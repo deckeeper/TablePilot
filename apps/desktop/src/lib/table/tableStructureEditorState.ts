@@ -1,6 +1,7 @@
 import type { ColumnInfo, DatabaseConnectionInfo, DatabaseType, ForeignKeyInfo, IndexInfo, TriggerInfo } from "@/types/database.ts";
 import type { ColumnExtra, EditableStructureColumn, EditableStructureForeignKey, EditableStructureIndex, EditableStructureTrigger } from "@/lib/table/tableStructureEditorSql.ts";
 import { getStarRocksCapabilities, STARROCKS_DATA_TYPES } from "@/lib/table/starrocksCapabilities";
+import { exactOracleTriggerMetadata, oracleTriggerIdentityKey } from "@/lib/database/oracleTriggerIdentity";
 
 export interface CopySourceColumnDetails {
   /** Column default as shown in the copy-fields dialog, or null when there is none. */
@@ -64,6 +65,34 @@ export function structureColumnCommentsForCopy(columns: readonly Pick<EditableSt
  * for a name the user typed (`#9654`) and for a metadata name, which is passed
  * through byte-exact so that an unrelated edit never turns into a bogus rename.
  */
+/**
+ * Characters that are invisible or confusable inside a column name. Cc covers
+ * control characters (tabs, newlines, DEL), Cf covers format characters (zero
+ * width, bidi, soft hyphen, BOM) and Zs covers every Unicode space; U+0020 is
+ * excluded because a normal space is visible and only matters at the edges.
+ */
+const INVISIBLE_COLUMN_NAME_CHARACTERS = /[\p{Cc}\p{Cf}\p{Zs}]+/gu;
+
+/** Leading or trailing ASCII space: preserved byte-for-byte by SQL, but invisible in the input. */
+const EDGE_SPACE_COLUMN_NAME = /^ +| +$/g;
+
+function escapeColumnNameCharacters(characters: string): string {
+  return Array.from(characters)
+    .map((character) => "\\u" + character.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0"))
+    .join("");
+}
+
+/**
+ * `name` with invisible characters spelled out as `\\uXXXX`, e.g. `id\\u200B`.
+ * Inner ASCII spaces stay readable; only leading/trailing ones are spelled out
+ * because they are invisible in the input yet preserved byte-for-byte by SQL.
+ * Equal to `name` when nothing is hidden.
+ */
+export function displayColumnNameWithInvisibleCharacters(name: string): string {
+  const escaped = name.replace(INVISIBLE_COLUMN_NAME_CHARACTERS, (characters) => (/^[ ]+$/u.test(characters) ? characters : escapeColumnNameCharacters(characters)));
+  return escaped.replace(EDGE_SPACE_COLUMN_NAME, escapeColumnNameCharacters);
+}
+
 export function draftColumnNameForSql(name: string, originalName?: string | null): string {
   return originalName === name ? name : name.trimEnd();
 }
@@ -575,6 +604,7 @@ export const DATA_TYPE_OPTIONS: Record<string, string[]> = {
   ],
   duckdb: ["BOOLEAN", "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "FLOAT", "DOUBLE", "DECIMAL", "VARCHAR", "TEXT", "BLOB", "DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL", "UUID", "JSON"],
   h2: ["BOOLEAN", "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "IDENTITY", "DECIMAL", "NUMERIC", "REAL", "DOUBLE", "FLOAT", "CHAR", "CHARACTER", "VARCHAR", "VARCHAR_IGNORECASE", "CLOB", "BINARY", "VARBINARY", "BLOB", "DATE", "TIME", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE", "UUID", "ARRAY", "JSON"],
+  cnosdb: ["BOOLEAN", "BIGINT", "BIGINT UNSIGNED", "DOUBLE", "STRING", "BINARY", "TIMESTAMP"],
 };
 
 const DATA_TYPE_OPTION_ALIASES: Partial<Record<DatabaseType, string>> = {
@@ -1105,6 +1135,13 @@ function columnDataTypeForEditor(column: ColumnInfo, databaseType?: DatabaseType
     const minimum = normalized === "bit" || normalized === "varbit" ? 1 : 0;
     if (precision >= minimum) return combineDataTypeForDatabase(databaseType, baseType, String(precision));
   }
+  // Dameng reports TIMESTAMP(6)/TIME(6) precision in DATA_SCALE while keeping
+  // DATA_PRECISION null. Without this the structure editor opens a column
+  // declared as TIMESTAMP(6) as a bare TIMESTAMP and a later save loses the
+  // fractional-second precision (#12444).
+  if (databaseType === "dameng" && (normalized === "timestamp" || normalized === "time") && Number.isInteger(column.numeric_scale)) {
+    return combineDataTypeForDatabase(databaseType, baseType, String(column.numeric_scale));
+  }
   if (NUMERIC_PRECISION_METADATA_TYPES.has(normalized) && Number.isInteger(column.numeric_precision) && Number(column.numeric_precision) > 0) {
     const scale = Number.isInteger(column.numeric_scale) && Number(column.numeric_scale) >= 0 ? `,${column.numeric_scale}` : "";
     return combineDataTypeForDatabase(databaseType, baseType, `${column.numeric_precision}${scale}`);
@@ -1290,7 +1327,7 @@ export function sortStructureIndexColumnOptions<T extends { name: string }>(opti
 
 export function createIndexDrafts(indexes: IndexInfo[]): EditableStructureIndex[] {
   return indexes.map((index) => ({
-    id: `existing:${index.name}`,
+    id: index.owner == null ? `existing:${index.name}` : `existing-owned-index:${JSON.stringify([index.owner, index.name])}`,
     name: index.name,
     columns: [...index.columns],
     nameEdited: true,
@@ -1350,7 +1387,7 @@ export function createForeignKeyDrafts(foreignKeys: ForeignKeyInfo[], databaseTy
 
 export function createTriggerDrafts(triggers: TriggerInfo[]): EditableStructureTrigger[] {
   return triggers.map((trigger) => ({
-    id: `existing:${trigger.name}`,
+    id: exactOracleTriggerMetadata(trigger) ? `existing:exact:${oracleTriggerIdentityKey(exactOracleTriggerMetadata(trigger)!)}` : `existing:${trigger.name}`,
     name: trigger.name,
     timing: trigger.timing,
     event: trigger.event,
@@ -1368,7 +1405,8 @@ export function canEditStructuredTriggerDraft(databaseType: DatabaseType | undef
   // REFERENCING, FOLLOWS, ...) that the timing/event/body form would drop on CREATE OR REPLACE.
   // Dameng reports a plain body plus a separate `WHEN` clause, so the same guard applies: the
   // structured form can only rebuild triggers that have neither of those extra clauses.
-  if (databaseType !== "oracle" && databaseType !== "dameng") return true;
+  if (databaseType !== "oracle" && databaseType !== "oceanbase-oracle" && databaseType !== "dameng") return true;
+  if (exactOracleTriggerMetadata(trigger.original) && trigger.loadedOracleStructured !== true) return false;
   return isStructuredOracleTriggerSource(trigger.original.statement) && !trigger.original.condition?.trim();
 }
 
