@@ -3,12 +3,15 @@ import { reactive, ref, computed, watch, type ComponentPublicInstance } from "vu
 import { useI18n } from "vue-i18n";
 import { useConnectionStore } from "@/stores/connectionStore";
 import * as api from "@/lib/backend/api";
+import { BackendErrorException } from "@/lib/backend/errorUtils";
 import type { ColumnGenerateConfig, TableGenerateConfig } from "@/lib/dataGrid/dataGenerate";
-import { defaultGeneratorParams, displayGeneratedValue, findGeneratorKey, formatGeneratedValue, generateTableData, supportsGeneratedMultiRowValues, UniqueValueGenerationError } from "@/lib/dataGrid/dataGenerate";
+import { defaultGeneratorParams, displayGeneratedValue, findGeneratorKey, formatGeneratedValue, generateTableData, nextIntegerSequenceStart, supportsGeneratedMultiRowValues, UniqueValueGenerationError } from "@/lib/dataGrid/dataGenerate";
 import { qualifiedTableName, quoteTableIdentifier } from "@/lib/table/tableSelectSql";
+import { constrainMysqlGenerateColumns, mysqlGeneratePartitionQuery, MysqlGeneratePartitionError, type MysqlGeneratePartition } from "@/lib/dataGrid/mysqlGeneratePartitions";
 import { uniqueConstraintColumns } from "@/lib/table/uniqueConstraintColumns";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
 import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
+import { truncateTableStatement } from "@/lib/database/dbAdminSql";
 import { executeWithProductionSqlGuard } from "@/lib/database/productionExecutionGuard";
 import GeneratorParamsPanel from "./params/GeneratorParamsPanel.vue";
 import type { ColumnInfo, TableInfo } from "@/types/database";
@@ -18,8 +21,8 @@ import { Dialog, DialogHeader, DialogTitle, DialogScrollContent, DialogContent, 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Database, Table, Columns, Loader2, Save, Upload, Settings, ChevronRight, X, AlertCircle, ArrowUp, ArrowDown, Minimize2 } from "@lucide/vue";
-import { ScrollArea } from "@/components/ui/scroll-area";
 
 const { t } = useI18n();
 const store = useConnectionStore();
@@ -156,6 +159,7 @@ async function loadSchemas() {
                     c.name,
                     {
                       dataType: c.data_type,
+                      isPrimaryKey: c.is_primary_key,
                       isAutoIncrement: isAI,
                       columnDefault: c.column_default,
                       numericPrecision: c.numeric_precision,
@@ -271,6 +275,7 @@ async function loadColumns(schema: string, table: string) {
           c.name,
           {
             dataType: c.data_type,
+            isPrimaryKey: c.is_primary_key,
             isAutoIncrement: isAI,
             columnDefault: c.column_default,
             numericPrecision: c.numeric_precision,
@@ -420,8 +425,8 @@ function displayPreviewCell(cell: unknown): string {
   return displayGeneratedValue(cell);
 }
 
-async function fetchMaxValues(cfg: TableGenerateConfig): Promise<Record<string, number>> {
-  const starts: Record<string, number> = {};
+async function fetchMaxValues(cfg: TableGenerateConfig): Promise<Record<string, number | string>> {
+  const starts: Record<string, number | string> = {};
   const aiCols = cfg.columns.filter((c) => {
     const ck = colKey(cfg.schema, cfg.tableName, c.columnName);
     return c.isAutoIncrement && checkedColumns[ck] !== false;
@@ -434,13 +439,23 @@ async function fetchMaxValues(cfg: TableGenerateConfig): Promise<Record<string, 
       const schemaPart = cfg.schema ? `${quoteTableIdentifier(dbType.value, cfg.schema)}.` : "";
       const sql = `SELECT COALESCE(MAX(${quoteTableIdentifier(dbType.value, col.columnName)}), 0) FROM ${schemaPart}${quoteTableIdentifier(dbType.value, cfg.tableName)}`;
       const result = await api.executeQuery(cid, db, sql, cfg.schema, undefined, { maxRows: 1 });
-      const val = result.rows.length > 0 ? Number(result.rows[0][0]) : 0;
-      starts[col.columnName] = (Number.isNaN(val) ? 0 : val) + 1;
+      starts[col.columnName] = result.rows.length > 0 ? nextIntegerSequenceStart(result.rows[0][0]) : 1;
     } catch {
       starts[col.columnName] = 1;
     }
   }
   return starts;
+}
+
+async function constrainPartitionColumns(cfg: TableGenerateConfig, columns: ColumnGenerateConfig[]): Promise<ColumnGenerateConfig[]> {
+  if (dbType.value !== "mysql") return columns;
+  // Native MySQL listPartitions currently returns no metadata. Use the catalog
+  // directly, and propagate read failures rather than inserting unconstrained rows.
+  const result = await api.executeQuery(props.prefillConnectionId!, props.prefillDatabase!, mysqlGeneratePartitionQuery(cfg.schema || cfg.database, cfg.tableName), cfg.schema, undefined, { maxRows: 8192 });
+  if (result.execution_error || result.error) throw new BackendErrorException(result.error || "Partition metadata query failed.");
+  if (result.truncated || result.has_more) throw new MysqlGeneratePartitionError(cfg.tableName, "incomplete partition metadata");
+  const partitions: MysqlGeneratePartition[] = result.rows.map((row) => ({ method: String(row[0] ?? ""), expression: String(row[1] ?? ""), description: String(row[2] ?? "") }));
+  return constrainMysqlGenerateColumns({ ...cfg, columns, rowCount: normalizeRowCount(cfg.rowCount) }, partitions);
 }
 
 function buildSampleResult(cfg: TableGenerateConfig, columns: ColumnGenerateConfig[], targetRowCount: number): GeneratedTableResult {
@@ -479,6 +494,7 @@ async function doGenerate() {
           return col;
         });
       }
+      columns = await constrainPartitionColumns(cfg, columns);
       results.push(buildSampleResult(cfg, columns, normalizeRowCount(cfg.rowCount)));
     }
   } catch (error) {
@@ -509,6 +525,7 @@ async function regenerate() {
   }
   generationError.value = "";
   try {
+    columns = await constrainPartitionColumns(cfg, columns);
     generatedResults.value[previewTableIndex.value] = buildSampleResult(cfg, columns, normalizeRowCount(cfg.rowCount));
   } catch (error) {
     generationError.value = generationErrorMessage(error);
@@ -516,6 +533,9 @@ async function regenerate() {
 }
 
 function generationErrorMessage(error: unknown): string {
+  if (error instanceof MysqlGeneratePartitionError) {
+    return t("dataGenerate.partitionValuesUnsupported", { table: error.table, expression: error.expression });
+  }
   if (error instanceof UniqueValueGenerationError) {
     return t("dataGenerate.uniqueExhausted", { table: error.tableName, column: error.columnName, attempts: error.attempts });
   }
@@ -580,7 +600,7 @@ function sqlStatementsForTable(r: GeneratedTableResult): string[] {
   const stmts: string[] = [];
   const targetTable = qualifiedTableName({ databaseType: dbType.value, schema: r.schema, tableName: r.tableName, database: props.prefillDatabase });
   if (generateOptions.truncate) {
-    stmts.push(`TRUNCATE TABLE ${targetTable};`);
+    stmts.push(truncateTableStatement(dbType.value, targetTable));
   }
   if (generateOptions.extendedInsert || !supportsGeneratedMultiRowValues(dbType.value)) {
     stmts.push(...r.statements);
@@ -891,7 +911,7 @@ async function onFileSelected(event: Event) {
 
 <template>
   <Dialog v-model:open="open">
-    <DialogScrollContent class="max-w-[1100px] pt-12">
+    <DialogScrollContent class="flex min-h-0 min-w-0 max-w-[1100px] flex-col overflow-hidden pt-12">
       <DialogHeader>
         <DialogTitle class="flex items-center gap-2 text-base">
           <Database class="h-4 w-4" />
@@ -904,16 +924,16 @@ async function onFileSelected(event: Event) {
         <span class="ml-1 font-medium">{{ connectionName || props.prefillDatabase }}</span>
       </div>
 
-      <div v-if="generationError" class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive" role="alert">{{ generationError }}</div>
+      <div v-if="generationError" class="max-h-24 overflow-y-auto rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive" role="alert">{{ generationError }}</div>
 
       <template v-if="currentStep === 'config'">
-        <div class="flex gap-4 min-h-[400px]">
+        <div class="flex min-h-0 gap-4">
           <!-- left: schema tree -->
-          <div class="w-64 shrink-0 rounded-md border">
+          <div class="flex w-64 shrink-0 flex-col rounded-md border">
             <div class="border-b px-3 py-2 text-xs font-medium text-muted-foreground">
               {{ t("dataGenerate.databaseObjects") }}
             </div>
-            <ScrollArea class="h-[380px] p-1">
+            <div class="h-[380px] overflow-y-auto overscroll-none p-1">
               <div v-if="loading" class="flex items-center justify-center py-8">
                 <Loader2 class="h-4 w-4 animate-spin text-muted-foreground" />
               </div>
@@ -965,12 +985,12 @@ async function onFileSelected(event: Event) {
                   {{ schemaError[sc] }}
                 </div>
               </div>
-            </ScrollArea>
+            </div>
           </div>
 
           <!-- right: active table config -->
-          <div class="flex-1 rounded-md border">
-            <div class="h-[380px] p-1 pt-10 overflow-y-auto">
+          <div class="flex min-w-0 flex-1 flex-col rounded-md border">
+            <div class="h-[380px] overflow-y-auto overscroll-none p-1 pt-10">
               <div v-if="!activeCfg" class="flex h-full items-center justify-center text-xs text-muted-foreground">
                 {{ t("dataGenerate.selectTable") }}
               </div>
@@ -1022,15 +1042,18 @@ async function onFileSelected(event: Event) {
           <div />
         </div>
 
-        <div class="rounded-md border w-full overflow-hidden">
+        <div class="flex min-h-0 w-full flex-col overflow-hidden rounded-md border">
           <div v-if="generatedResults.length === 0" class="flex h-[420px] items-center justify-center text-xs text-muted-foreground">{{ t("dataGenerate.noData") }}</div>
           <template v-else>
             <div class="flex items-center justify-between px-3 py-2 border-b bg-muted/10">
               <div class="flex items-center gap-2">
                 <span class="text-xs text-muted-foreground">{{ t("dataGenerate.target") }}:</span>
-                <select v-if="generatedResults.length > 1" v-model="previewTableIndex" class="h-7 rounded border bg-background px-2 text-xs">
-                  <option v-for="(r, i) in generatedResults" :key="i" :value="i">{{ r.tableName }}</option>
-                </select>
+                <Select v-if="generatedResults.length > 1" v-model="previewTableIndex">
+                  <SelectTrigger size="sm" class="text-xs" :aria-label="t('dataGenerate.target')"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem v-for="(r, i) in generatedResults" :key="i" :value="i">{{ r.tableName }}</SelectItem>
+                  </SelectContent>
+                </Select>
                 <span v-else class="text-sm font-medium">{{ generatedResults[0].tableName }}</span>
                 <span class="text-xs text-muted-foreground">{{ t("dataGenerate.previewRowCount", { count: currentPreview.targetRowCount }) }}</span>
               </div>
@@ -1051,7 +1074,7 @@ async function onFileSelected(event: Event) {
                 <span>{{ t("dataGenerate.elapsed", { seconds: Math.round(insertProgress.elapsedMs / 1000) }) }}</span>
               </div>
             </div>
-            <div class="flex flex-col h-[380px]">
+            <div class="flex h-[380px] min-h-0 flex-col">
               <div class="flex-1 overflow-auto overscroll-none bg-background">
                 <table class="w-full text-xs border-collapse" style="table-layout: auto">
                   <thead>
@@ -1088,7 +1111,7 @@ async function onFileSelected(event: Event) {
       </template>
 
       <template v-else-if="currentStep === 'result'">
-        <div class="rounded-md border">
+        <div class="flex min-h-0 flex-col rounded-md border">
           <div class="border-b bg-muted/10 px-4 py-2 text-sm font-medium">{{ t("dataGenerate.resultTitle") }}</div>
           <div class="divide-y max-h-[400px] overflow-y-auto">
             <div v-for="r in executeResults" :key="r.table" class="px-4 py-3 text-xs">
@@ -1108,8 +1131,8 @@ async function onFileSelected(event: Event) {
         </div>
       </template>
 
-      <DialogFooter class="flex items-center justify-between border-t pt-3 sm:justify-between">
-        <div class="flex items-center gap-2">
+      <DialogFooter class="flex shrink-0 items-center justify-between border-t pt-3 sm:justify-between">
+        <div class="flex flex-wrap items-center gap-2">
           <template v-if="currentStep === 'config'">
             <Button variant="outline" size="sm" class="h-7 text-xs" @click="saveProfile">
               <Save class="mr-1 h-3 w-3" />
@@ -1132,7 +1155,7 @@ async function onFileSelected(event: Event) {
             <Button variant="outline" size="sm" class="h-7 text-xs" @click="copySampleSql">{{ t("dataGenerate.copySampleSql") }}</Button>
           </template>
         </div>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <Button variant="outline" size="sm" class="h-7 text-xs" @click="open = false">
             <Minimize2 v-if="executing" class="mr-1 h-3 w-3" />
             <X v-else class="mr-1 h-3 w-3" />
