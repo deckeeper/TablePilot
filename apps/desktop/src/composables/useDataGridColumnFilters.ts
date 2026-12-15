@@ -1,6 +1,16 @@
 import { computed, ref, watch, type ComputedRef, type Ref } from "vue";
 import { buildColumnValueFilterCondition, buildColumnValuesFilterCondition, parseFilterValue, removeColumnValueFilterCondition, replaceColumnValueFilterCondition, appendColumnValueFilterCondition } from "@/lib/dataGrid/dataGridColumnFilter";
-import { buildDataGridLocalFilterOptions, sortDataGridLocalFilterOptions, type DataGridLocalFilterSort, dataGridLocalFilterKey, dataGridLocalFilterLabel, rowMatchesDataGridLocalColumnFilters, type DataGridLocalFilterOption } from "@/lib/dataGrid/dataGridLocalColumnFilterState";
+import {
+  buildDataGridLocalFilterOptions,
+  filterDataGridLocalFilterOptions,
+  parseDataGridLocalFilterCountQuery,
+  sortDataGridLocalFilterOptions,
+  type DataGridLocalFilterSort,
+  dataGridLocalFilterKey,
+  dataGridLocalFilterLabel,
+  rowMatchesDataGridLocalColumnFilters,
+  type DataGridLocalFilterOption,
+} from "@/lib/dataGrid/dataGridLocalColumnFilterState";
 import type { DataGridCachedServerColumnFilter } from "@/lib/dataGrid/dataGridFilterBuilderPersistence";
 import type { CellValue } from "@/lib/dataGrid/cellValue";
 import { DATA_GRID_DISTINCT_VALUE_DEFAULT_LIMIT, useDataGridDistinctValueLoader } from "@/composables/useDataGridDistinctValueLoader";
@@ -48,6 +58,14 @@ export interface UseDataGridColumnFiltersOptions {
   getConnectionConfig: () => Pick<ConnectionConfig, "driver_profile" | "query_timeout_secs" | "query_timeout_inherit"> | undefined;
   getIdentifierQuote: () => string | undefined;
   getGlobalQueryTimeoutSecs: () => number | undefined;
+  /**
+   * #13237: in-memory value filters for grids that cannot re-query (query
+   * results). They share this local-filter surface so the funnel and the
+   * chip/clear path also cover them.
+   */
+  getClientColumnFilterActive?: (columnIndex: number) => boolean;
+  getClientFilterCount?: () => number;
+  clearClientFilters?: (columnIndex?: number) => void;
   getDistinctWhereInput?: (columnIndex: number) => string | undefined;
   getNewRows: () => readonly (readonly CellValue[])[];
   getRowData: (row: CellValue[], sourceIndex: number) => readonly CellValue[];
@@ -65,6 +83,10 @@ export const DATA_GRID_SERVER_COLUMN_FILTER_LIMIT = DATA_GRID_DISTINCT_VALUE_DEF
 export function useDataGridColumnFilters(options: UseDataGridColumnFiltersOptions) {
   const { state } = options;
   const localFilterSort = ref<DataGridLocalFilterSort>({ field: "value", direction: "asc" });
+  // The database list already arrives as COUNT(*) DESC, value. Keep that exact
+  // order (DB collation / NULL placement) until the user clicks a header, so
+  // opening the panel never reshuffles equal-count rows.
+  const serverFilterSortTouched = ref(false);
   const distinctValueLoader = useDataGridDistinctValueLoader({
     scopeIdentity: options.scopeIdentity,
     getConnectionId: options.getConnectionId,
@@ -85,7 +107,8 @@ export function useDataGridColumnFilters(options: UseDataGridColumnFiltersOption
   const serverFilterValueByKey = distinctValueLoader.valueByKey;
 
   function toggleLocalFilterSort(field: DataGridLocalFilterSort["field"]) {
-    if (state.localFilterDraft.value?.mode !== "local") return;
+    if (!state.localFilterDraft.value) return;
+    serverFilterSortTouched.value = true;
     const current = localFilterSort.value;
     localFilterSort.value = {
       field,
@@ -130,8 +153,8 @@ export function useDataGridColumnFilters(options: UseDataGridColumnFiltersOption
     return [...filteredOptions, ...selectedOptions.map((option) => ({ ...option, count: 0 }))].sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: "base" }));
   }
 
-  const localFilterActive = (columnIndex: number) => !!state.localColumnFilters.value[columnIndex]?.size || !!state.serverColumnFilters.value[columnIndex];
-  const localFilterCount = computed(() => Object.values(state.localColumnFilters.value).filter((values) => values.size).length);
+  const localFilterActive = (columnIndex: number) => !!state.localColumnFilters.value[columnIndex]?.size || !!state.serverColumnFilters.value[columnIndex] || !!options.getClientColumnFilterActive?.(columnIndex);
+  const localFilterCount = computed(() => Object.values(state.localColumnFilters.value).filter((values) => values.size).length + (options.getClientFilterCount?.() ?? 0));
   const serverColumnFilterCount = computed(() => Object.keys(state.serverColumnFilters.value).length);
   const hasLocalColumnFilters = computed(() => localFilterCount.value > 0);
   const hasServerColumnFilters = computed(() => serverColumnFilterCount.value > 0);
@@ -168,9 +191,10 @@ export function useDataGridColumnFilters(options: UseDataGridColumnFiltersOption
     return columnIndex === undefined ? [] : buildLocalFilterOptions(columnIndex);
   });
   const localFilterOptions = computed(() => {
-    if (state.localFilterDraft.value?.mode === "server") return serverFilterOptions.value;
-    const query = state.localFilterSearch.value.trim().toLowerCase();
-    const matchingOptions = localFilterAllOptions.value.filter((option) => !query || option.label.toLowerCase().includes(query));
+    // Server values arrive as COUNT(*) DESC, value; keep that as the default
+    // order but let the same header toggles re-sort the loaded set.
+    if (state.localFilterDraft.value?.mode === "server") return serverFilterSortTouched.value ? sortDataGridLocalFilterOptions(serverFilterOptions.value, localFilterSort.value) : serverFilterOptions.value;
+    const matchingOptions = filterDataGridLocalFilterOptions(localFilterAllOptions.value, state.localFilterSearch.value);
     // Sort before limiting so frequent values outside the default first 500 remain discoverable.
     // buildDataGridLocalFilterOptions already returns value-ascending options, so the default
     // sort state skips the re-sort instead of re-running it on every search keystroke.
@@ -191,15 +215,19 @@ export function useDataGridColumnFilters(options: UseDataGridColumnFiltersOption
   const canApplyTypedLocalFilterValue = computed(() => {
     const typed = localFilterTypedValue.value;
     if (!state.localFilterDraft.value || !typed || !options.canUseWhereSearch.value) return false;
+    if (parseDataGridLocalFilterCountQuery(typed)) return false;
     const normalized = typed.toLowerCase();
     return !localFilterAllOptions.value.some((option) => option.label.toLowerCase() === normalized);
   });
 
   function openLocalFilter(columnIndex: number, requestedMode: DataGridLocalFilterMode = "local") {
     options.onOpen?.();
-    localFilterSort.value = { field: "value", direction: "asc" };
     state.localFilterSearch.value = "";
     const mode = requestedMode === "server" && options.canUseServerColumnFilter.value ? "server" : "local";
+    // The database list has always opened as count-desc (the SQL order), while
+    // the local list opens value-asc; keep both defaults unchanged.
+    localFilterSort.value = mode === "server" ? { field: "count", direction: "desc" } : { field: "value", direction: "asc" };
+    serverFilterSortTouched.value = false;
     const allKeys = mode === "server" ? [] : buildLocalFilterOptions(columnIndex).map((option) => option.key);
     state.localFilterDraft.value = {
       columnIndex,
@@ -216,6 +244,7 @@ export function useDataGridColumnFilters(options: UseDataGridColumnFiltersOption
     state.localFilterOpenColumn.value = null;
     state.localFilterDraft.value = null;
     state.localFilterSearch.value = "";
+    serverFilterSortTouched.value = false;
     distinctValueLoader.reset();
   }
 
@@ -312,6 +341,13 @@ export function useDataGridColumnFilters(options: UseDataGridColumnFiltersOption
     options.resetGridVerticalScroll();
   }
 
+  function resolveFilterColumnInfo(columnIndex: number, columnName: string): Pick<ColumnInfo, "data_type"> | undefined {
+    const tableColumn = options.getTableMeta()?.columns.find((column) => column.name === columnName);
+    if (tableColumn?.data_type.trim()) return tableColumn;
+    const resultType = options.getResult().column_types?.[columnIndex]?.trim();
+    return resultType ? { data_type: resultType } : tableColumn;
+  }
+
   async function applyServerColumnFilter(draft: DataGridLocalFilterDraft) {
     if (!draft.touched && !state.localFilterSearch.value.trim()) {
       closeLocalFilter();
@@ -332,7 +368,7 @@ export function useDataGridColumnFilters(options: UseDataGridColumnFiltersOption
       databaseType: options.resolvedDatabaseType.value,
       identifierQuote: options.getIdentifierQuote(),
       columnName,
-      columnInfo: options.getTableMeta()?.columns.find((column) => column.name === columnName),
+      columnInfo: resolveFilterColumnInfo(draft.columnIndex, columnName),
       values,
     });
     if (!condition) return;
@@ -354,7 +390,7 @@ export function useDataGridColumnFilters(options: UseDataGridColumnFiltersOption
     if (!draft) return;
     const columnName = options.getResult().columns[draft.columnIndex];
     if (!columnName) return;
-    const columnInfo = options.getTableMeta()?.columns.find((column) => column.name === columnName);
+    const columnInfo = resolveFilterColumnInfo(draft.columnIndex, columnName);
     const condition = await buildColumnValueFilterCondition({
       databaseType: options.resolvedDatabaseType.value,
       identifierQuote: options.getIdentifierQuote(),
@@ -405,6 +441,7 @@ export function useDataGridColumnFilters(options: UseDataGridColumnFiltersOption
       }
     }
     closeLocalFilter();
+    options.clearClientFilters?.(columnIndex);
     options.resetGridVerticalScroll();
     if (removedServerFilter && applyServerWhereFilter && options.canUseWhereSearch.value) void options.applyWhereFilter();
   }
