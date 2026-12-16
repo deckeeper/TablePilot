@@ -102,6 +102,7 @@ vi.mock("@lucide/vue", () => {
     AlertTriangle: Icon,
     Check: Icon,
     ChevronDown: Icon,
+    Gauge: Icon,
     Globe2: Icon,
     KeyRound: Icon,
     Lock: Icon,
@@ -133,7 +134,23 @@ vi.mock("@/components/ui/popover", () => ({
   PopoverTrigger: passthrough("div"),
 }));
 vi.mock("@/components/ui/select", () => ({
-  Select: passthrough("div"),
+  Select: defineComponent({
+    inheritAttrs: false,
+    setup(_, { attrs, slots }) {
+      return () =>
+        h("div", [
+          slots.default?.(),
+          h(
+            "select",
+            {
+              "data-test-select-model": "",
+              onChange: (event: Event) => (attrs["onUpdate:modelValue"] as (value: string) => void)((event.target as HTMLSelectElement).value),
+            },
+            ["all", "locked", "unlocked"].map((value) => h("option", { value }, value)),
+          ),
+        ]);
+    },
+  }),
   SelectContent: passthrough("div"),
   SelectItem: passthrough("div"),
   SelectTrigger: passthrough("div"),
@@ -956,6 +973,45 @@ describe("DatabaseUserAdmin MySQL grant loading", () => {
     expect(root.textContent).toContain("dbx_limited@%");
     expect(root.textContent).not.toContain("Access denied");
   });
+
+  it("previews direct grant and revoke SQL for an existing Doris user", async () => {
+    const dorisConnection: ConnectionConfig = {
+      ...connection,
+      id: "doris-grant-editor",
+      name: "Doris grant editor",
+      db_type: "doris",
+      driver_profile: "doris",
+      database: "analytics",
+      port: 9030,
+    };
+    const grants = {
+      columns: ["UserIdentity", "DatabasePrivs"],
+      rows: [["'reporter'@'%'", "internal.analytics: Select_priv"]],
+    };
+    mocks.ensureConnected.mockResolvedValue(undefined);
+    mocks.getConfig.mockReturnValue(dorisConnection);
+    mocks.executeQuery.mockResolvedValueOnce(grants).mockResolvedValueOnce(grants);
+
+    root = document.createElement("div");
+    document.body.append(root);
+    app = createApp(DatabaseUserAdmin, { connection: dorisConnection });
+    app.mount(root);
+
+    await vi.waitFor(() => expect(mocks.executeQuery).toHaveBeenCalledTimes(2));
+    const scopeInputs = root.querySelectorAll<HTMLInputElement>('input[placeholder="*"]');
+    expect(scopeInputs).toHaveLength(2);
+    const tableInput = scopeInputs[1]!;
+    tableInput.value = "orders";
+    tableInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await nextTick();
+
+    findButton("userAdmin.grant")!.click();
+    await vi.waitFor(() => expect(root?.textContent).toContain("GRANT SELECT_PRIV ON `internal`.`analytics`.`orders` TO 'reporter'@'%';"));
+    root.querySelector<HTMLButtonElement>("[data-test-request-close]")!.click();
+    await nextTick();
+    findButton("userAdmin.revoke")!.click();
+    await vi.waitFor(() => expect(root?.textContent).toContain("REVOKE SELECT_PRIV ON `internal`.`analytics`.`orders` FROM 'reporter'@'%';"));
+  });
 });
 
 function findButton(text: string): HTMLButtonElement | undefined {
@@ -1213,6 +1269,55 @@ async function mountNativeMysqlUserAdmin() {
   await nextTick();
 }
 
+describe("DatabaseUserAdmin account status", () => {
+  it.each([false, true])("displays and filters locked accounts (OceanBase: %s)", async (oceanbase) => {
+    const metadata = oceanbase ? [] : ["password_expired", "password_last_changed"];
+    mocks.ensureConnected.mockResolvedValue(undefined);
+    mocks.executeQuery
+      .mockResolvedValueOnce({
+        columns: ["user", "host", "plugin", "account_locked", ...metadata],
+        rows: [
+          ["app", "%", "mysql_native_password", "Y", ...(oceanbase ? [] : ["Y", "2026-10-01 12:00:00"])],
+          ["reader", "%", "mysql_native_password", "N"],
+          ["unknown", "%", "mysql_native_password", null],
+        ],
+      })
+      .mockResolvedValue({ columns: ["Grants"], rows: [] });
+    const current = { ...nativeMysqlConnection, driver_profile: oceanbase ? "oceanbase" : "mysql" };
+    mountWithReactiveConnection(current);
+    await vi.waitFor(() => expect(root?.querySelector("dd")?.textContent).toBe("userAdmin.accountLocked"));
+    expect(mocks.executeQuery.mock.calls[0][2]).toContain("account_locked");
+    expect(mocks.executeQuery.mock.calls[0][2].includes("password_expired")).toBe(!oceanbase);
+    expect(root?.textContent?.includes("2026-10-01 12:00:00")).toBe(!oceanbase);
+
+    const select = root!.querySelector<HTMLSelectElement>("aside select[data-test-select-model]")!;
+    select.value = "unlocked";
+    select.dispatchEvent(new Event("change"));
+    await nextTick();
+    const list = root!.querySelector("aside")!;
+    expect(list.textContent).toContain("reader@%");
+    expect(list.textContent).not.toContain("unknown@%");
+    expect(list.textContent).not.toContain("app@%");
+    select.value = "locked";
+    select.dispatchEvent(new Event("change"));
+    await nextTick();
+    expect(list.textContent).toContain("app@%");
+    expect(list.textContent).not.toContain("reader@%");
+  });
+
+  it("retries the old listing when status columns are missing and never marks missing status as unlocked", async () => {
+    mocks.ensureConnected.mockResolvedValue(undefined);
+    mocks.executeQuery
+      .mockRejectedValueOnce(new Error("ERROR 1054 (42S22): Unknown column 'account_locked'"))
+      .mockResolvedValueOnce({ columns: ["user", "host", "plugin"], rows: [["legacy", "%", "mysql_native_password"]] })
+      .mockResolvedValue({ columns: ["Grants"], rows: [] });
+    mountWithReactiveConnection(nativeMysqlConnection);
+    await vi.waitFor(() => expect(root?.querySelector("dd")?.textContent).toBe("userAdmin.accountUnknown"));
+    expect(mocks.executeQuery.mock.calls[1][2]).toBe("SELECT User AS user, Host AS host, plugin AS plugin FROM mysql.user ORDER BY User, Host;");
+    expect(root?.querySelector('[aria-label="userAdmin.accountStatus"]')).toBeNull();
+  });
+});
+
 describe("DatabaseUserAdmin MySQL account Host changes", () => {
   it("shows the action only for native MySQL and validates the replacement Host", async () => {
     await mountNativeMysqlUserAdmin();
@@ -1268,7 +1373,7 @@ describe("DatabaseUserAdmin MySQL account Host changes", () => {
     await vi.waitFor(() => expect(mocks.executeQuery.mock.calls.some((call) => call[2] === "SHOW GRANTS FOR 'same-user'@'new-host';")).toBe(true));
     expect(mocks.executeMulti.mock.calls[0][2]).toBe("RENAME USER 'same-user'@'old-host' TO 'same-user'@'new-host';");
     expect(mocks.productionGuard).toHaveBeenCalledWith(expect.objectContaining({ connection: nativeMysqlConnection, sql: "RENAME USER 'same-user'@'old-host' TO 'same-user'@'new-host';" }));
-    expect(mocks.executeQuery.mock.calls.slice(2).map((call) => call[2])).toEqual(["SELECT User AS user, Host AS host, plugin AS plugin FROM mysql.user ORDER BY User, Host;", "SHOW GRANTS FOR 'same-user'@'new-host';"]);
+    expect(mocks.executeQuery.mock.calls.slice(2).map((call) => call[2])).toEqual(["SELECT User AS user, Host AS host, plugin, account_locked, password_expired, password_last_changed FROM mysql.user ORDER BY User, Host;", "SHOW GRANTS FOR 'same-user'@'new-host';"]);
     expect(root?.textContent).toContain("same-user@new-host");
     expect(root?.querySelector('input[placeholder="userAdmin.newHost"]')).toBeNull();
   });
@@ -1290,5 +1395,26 @@ describe("DatabaseUserAdmin MySQL account Host changes", () => {
     expect(root?.textContent).toContain("same-user@old-host");
     expect(root?.querySelector<HTMLInputElement>('input[placeholder="userAdmin.newHost"]')?.value).toBe("existing-host");
     expect(mocks.executeQuery).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("MySQL resource limits", () => {
+  it("loads the exact account, rejects invalid values and previews only changed limits", async () => {
+    await mountNativeMysqlUserAdmin();
+    mocks.executeQuery.mockResolvedValueOnce({ columns: ["max_questions", "max_updates", "max_connections", "max_user_connections"], rows: [[100, 3, 20, "4"]] });
+    findButton("userAdmin.resourceLimits")!.click();
+    await vi.waitFor(() => expect(root?.querySelector('[name="max_user_connections"]')).toBeTruthy());
+    expect(mocks.executeQuery.mock.calls[2][2]).toContain("WHERE User = 'same-user' AND Host = 'old-host'");
+    const input = root!.querySelector<HTMLInputElement>('[name="max_user_connections"]')!;
+    expect(input.value).toBe("4");
+    for (const value of ["4", "", "-1", "1.5", "4294967296", "0"]) {
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      await nextTick();
+      expect(findButton("userAdmin.previewSql")?.disabled).toBe(value !== "0");
+    }
+    findButton("userAdmin.previewSql")!.click();
+    await nextTick();
+    expect(root?.textContent).toContain("ALTER USER 'same-user'@'old-host' WITH MAX_USER_CONNECTIONS 0;");
   });
 });
