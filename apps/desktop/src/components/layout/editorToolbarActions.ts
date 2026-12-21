@@ -1,4 +1,5 @@
 import type { InjectionKey, Ref } from "vue";
+import type { ObjectSourceSavePayload } from "@/lib/table/objectSourceExport";
 
 /**
  * App-level orchestration behind the per-group SQL editor toolbar.
@@ -27,9 +28,13 @@ export interface EditorToolbarActions {
   blockDangerousRedisCommands: Ref<boolean>;
   /** Highlights the database selector of the tab that needs a database choice. */
   databaseRequiredSignalFor(tabId: string): number;
+  /** Highlights and opens the connection selector of the tab that needs a connection choice. */
+  connectionRequiredSignalFor(tabId: string): number;
   /** Captures the acting editor's execution snapshot before a toolbar click. */
   captureExecutionSnapshot(tabId: string): void;
   toolbarExecute(source: "pointer" | "keyboard", tabId: string): void;
+  toolbarExecuteAll(source: "pointer" | "keyboard", tabId: string): void;
+  /** Runs the whole script with no client-side deadline (server output still streams). */
   toolbarExecuteInNewResultTab(source: "pointer" | "keyboard", tabId: string): void;
   cancelExecution(tabId: string): void;
   explain(tabId: string): void;
@@ -38,7 +43,12 @@ export interface EditorToolbarActions {
   /** Flips the keyword-case preference and re-cases the acting tab's editor to match. */
   toggleSqlKeywordCase(tabId: string): void;
   saveSql(tabId: string): void;
+  saveObjectSourceLocal(tabId: string): void;
+  saveObjectSourceToLibrary(tabId: string): void;
+  saveObjectSourcePayloadToLibrary?(payload: ObjectSourceSavePayload): void;
+  saveRoutineToDatabase(tabId: string): void;
   saveAllTabs(tabIds?: string[]): void;
+  openRecentTables?(): void;
   openSqlFile(): void;
   importResultArchive(): void;
   pasteSqlInCondition(): void;
@@ -80,8 +90,10 @@ export function createNoopEditorToolbarActions(): EditorToolbarActions {
     explainMode: mode,
     blockDangerousRedisCommands: flag,
     databaseRequiredSignalFor: () => 0,
+    connectionRequiredSignalFor: () => 0,
     captureExecutionSnapshot: noop,
     toolbarExecute: noop,
+    toolbarExecuteAll: noop,
     toolbarExecuteInNewResultTab: noop,
     cancelExecution: noop,
     explain: noop,
@@ -89,6 +101,10 @@ export function createNoopEditorToolbarActions(): EditorToolbarActions {
     compressSql: noop,
     toggleSqlKeywordCase: noop,
     saveSql: noop,
+    saveObjectSourceLocal: noop,
+    saveObjectSourceToLibrary: noop,
+    saveObjectSourcePayloadToLibrary: noop,
+    saveRoutineToDatabase: noop,
     saveAllTabs: noop,
     openSqlFile: noop,
     importResultArchive: noop,

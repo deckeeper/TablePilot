@@ -9,6 +9,7 @@ export interface XlsxWorksheetData {
   columnComments?: readonly (string | null)[] | undefined;
   rows: readonly (readonly XlsxCellValue[])[];
   numericColumnRightAlign?: boolean;
+  bigintAsText?: boolean;
   autoFilter?: boolean;
   /** Render comments as a second header row (names row 1, comments row 2, data from row 3). */
   headerCommentRows?: boolean;
@@ -31,6 +32,7 @@ type ZipEntry = {
 const encoder = new TextEncoder();
 const CRC_TABLE = buildCrcTable();
 const XLSX_MAX_DATA_ROWS = 1_048_575;
+const XLSX_MAX_SHEET_ROWS = 1_048_576;
 
 function buildCrcTable(): number[] {
   const table: number[] = [];
@@ -184,6 +186,14 @@ function cellXml(value: XlsxCellValue, rowIndex: number, colIndex: number, style
   return `<c r="${ref}" t="inlineStr"${styleAttr}><is><t${spaceAttr}>${escapeXml(String(value))}</t></is></c>`;
 }
 
+function isXlsxBigintColumn(dataType?: string): boolean {
+  let normalized = dataType?.trim().toLowerCase() ?? "";
+  while (/^(?:nullable|lowcardinality)\s*\(.*\)$/.test(normalized)) {
+    normalized = normalized.slice(normalized.indexOf("(") + 1, -1).trim();
+  }
+  return !normalized.includes("[") && /^(?:bigint|ubigint|bigserial|int8|int64|uint64)(?:[ (]|$)/.test(normalized);
+}
+
 function worksheetXml(segment: XlsxWorksheetSegment): string {
   const data = segment.worksheet;
   const columns = data.columns;
@@ -194,6 +204,7 @@ function worksheetXml(segment: XlsxWorksheetSegment): string {
   const range = sheetRange(columns.length, totalRows);
   const widths = estimateColumnWidths(columns, rows, segment.rowStart, segment.rowEnd, data.columnComments, hasCommentRow);
   const rightAlignEnabled = data.numericColumnRightAlign !== false;
+  const textBigintColumns = data.bigintAsText ? data.columnTypes?.map(isXlsxBigintColumn) : undefined;
   const colsXml = widths.map((width, index) => `<col min="${index + 1}" max="${index + 1}" width="${width}" customWidth="1"/>`).join("");
   const headerXml = `<row r="1">${columns.map((column, index) => cellXml(hasCommentRow ? column : data.columnComments?.[index] || column, 0, index, 1)).join("")}</row>${
     hasCommentRow ? `<row r="2">${columns.map((_, index) => cellXml(data.columnComments?.[index] ?? null, 1, index, 1)).join("")}</row>` : ""
@@ -201,7 +212,17 @@ function worksheetXml(segment: XlsxWorksheetSegment): string {
   const bodyXml = Array.from({ length: segment.rowEnd - segment.rowStart }, (_, rowIndex) => {
     const row = rows[segment.rowStart + rowIndex]!;
     const excelRowIndex = rowIndex + headerRows + 1;
-    const cells = columns.map((colName, colIndex) => cellXml(row[colIndex], excelRowIndex - 1, colIndex, numericColumnStyle(data.columnTypes?.[colIndex], rightAlignEnabled), data.columnTypes?.[colIndex], colName)).join("");
+    const cells = columns
+      .map((colName, colIndex) => {
+        const columnType = data.columnTypes?.[colIndex];
+        const value = row[colIndex];
+        const style = numericColumnStyle(columnType, rightAlignEnabled);
+        if (textBigintColumns?.[colIndex]) {
+          return cellXml(typeof value === "number" ? String(value) : value, excelRowIndex - 1, colIndex, style, undefined, colName);
+        }
+        return cellXml(value, excelRowIndex - 1, colIndex, style, columnType, colName);
+      })
+      .join("");
     return `<row r="${excelRowIndex}">${cells}</row>`;
   }).join("");
 
@@ -218,10 +239,12 @@ function worksheetXml(segment: XlsxWorksheetSegment): string {
 }
 
 function splitWorksheetsForMaxRows(sheets: readonly XlsxWorksheetData[], maxDataRowsPerSheet: number): XlsxWorksheetSegment[] {
-  const maxRows = Number.isFinite(maxDataRowsPerSheet) ? Math.max(1, Math.floor(maxDataRowsPerSheet)) : XLSX_MAX_DATA_ROWS;
+  const requestedMaxRows = Number.isFinite(maxDataRowsPerSheet) ? Math.max(1, Math.floor(maxDataRowsPerSheet)) : XLSX_MAX_DATA_ROWS;
   const segments: XlsxWorksheetSegment[] = [];
 
   for (const worksheet of sheets) {
+    const hasCommentRow = worksheet.headerCommentRows === true && worksheet.columnComments?.some((comment) => !!comment?.trim());
+    const maxRows = Math.max(1, Math.min(requestedMaxRows, XLSX_MAX_SHEET_ROWS - (hasCommentRow ? 2 : 1)));
     if (worksheet.rows.length <= maxRows) {
       segments.push({ worksheet, sheetName: worksheet.sheetName, rowStart: 0, rowEnd: worksheet.rows.length });
       continue;

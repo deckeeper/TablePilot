@@ -15,6 +15,40 @@ describe("buildTableSelectTemplate", () => {
     ).toBe("SELECT *\nFROM public.dbx_smoke;");
   });
 
+  it("unquotes uppercase names in Kingbase Oracle compatibility mode when identifier quoting is off (#17260)", () => {
+    const base = {
+      databaseType: "kingbase" as const,
+      tableName: "T_USER",
+      columns: [{ name: "ID" }, { name: "T_NAME" }, { name: "t_lower" }],
+      quoteIdentifiers: false,
+    };
+    expect(buildTableSelectTemplate(base)).toBe('SELECT "ID", "T_NAME", t_lower\nFROM "T_USER";');
+    expect(buildTableSelectTemplate({ ...base, quoteFoldingDatabaseType: "oracle" })).toBe('SELECT ID, T_NAME, "t_lower"\nFROM T_USER;');
+    // PostgreSQL folding keeps quotes on names that would change case.
+    expect(buildTableSelectTemplate({ ...base, quoteFoldingDatabaseType: "postgres" })).toBe('SELECT "ID", "T_NAME", t_lower\nFROM "T_USER";');
+  });
+
+  it("honors lower keywordCase for a new-query table reference (#12933)", () => {
+    expect(
+      buildTableSelectTemplate({
+        databaseType: "postgres",
+        schema: "public",
+        tableName: "dbx_smoke",
+        quoteIdentifiers: false,
+        keywordCase: "lower",
+      }),
+    ).toBe("select *\nfrom public.dbx_smoke;");
+    expect(
+      buildTableSelectTemplate({
+        databaseType: "postgres",
+        schema: "public",
+        tableName: "dbx_smoke",
+        quoteIdentifiers: false,
+        keywordCase: "upper",
+      }),
+    ).toBe("SELECT *\nFROM public.dbx_smoke;");
+  });
+
   it("keeps required quotes for columns when identifier quoting is disabled", () => {
     expect(
       buildTableSelectTemplate({

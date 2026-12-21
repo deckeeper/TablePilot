@@ -1,19 +1,22 @@
+import { tableReads } from "@/lib/metadata/tableMetadataReads";
+import { sqlDocumentText } from "@/lib/editor/sqlDocumentText";
 import type { EditorView as EditorViewType } from "@codemirror/view";
 import { formatSqlForDisplay, sqlFormatDialectForDbType } from "@/lib/sql/sqlFormatter";
-import { applyDdlDatabaseQualifier, omitDdlIdentifierQuotes } from "@/lib/sql/ddlDisplay";
+import { applyDdlDatabaseQualifier, ddlQuoteFoldingDialectFor, omitDdlIdentifierQuotes } from "@/lib/sql/ddlDisplay";
 import { sqlCompletionContextFromSemantic } from "@/lib/sql/semantic/completion";
 import { buildSqlSemanticModel } from "@/lib/sql/semantic/model";
+import { resolveSqlDialectId } from "@/lib/sql/semantic/dialect";
 import { findCteColumnResolution, resolveCteColumnOrigins, type CteColumnOrigin } from "@/lib/sql/semantic/cteNavigation";
 import type { SqlSemanticModel, SqlSemanticRowSource } from "@/lib/sql/semantic/types";
 import { resolveSqlSemanticNavigationTarget } from "@/lib/sql/semantic/references";
-import { extractQualifiedIdentifierAt, isSqlKeyword, splitQualifiedIdentifier, sqlObjectHoverDetail, sqlObjectNavigationSourceKind } from "@/lib/sql/sqlNavigation";
+import { extractQualifiedIdentifierAt, isSqlKeyword, splitQualifiedIdentifier, sqlObjectHoverDetail, sqlObjectNavigationSourceKind, type SqlObjectNavigationTarget } from "@/lib/sql/sqlNavigation";
 import { buildHoverTableSql, ddlForHoverPreview, hoverTableMatchesScope, quoteIdentifier, quoteQualifiedName, reformatHoverDdl, scopeHoverTables, type HoverTableScope } from "@/lib/editor/hoverTableSql";
 import { matchHoverTableCandidates, resolveHoverTableLookupTarget } from "@/lib/editor/hoverTableLookup";
 import { loadObjectDdl } from "@/lib/metadata/objectDdlCache";
-import { applyDdlStoragePreference } from "@/lib/sql/ddlStorage";
+import { applyDdlTextPreferences } from "@/lib/sql/ddlPreferences";
 import { loadObjectMetadataFacet } from "@/lib/metadata/objectMetadataCache";
 import * as api from "@/lib/backend/api";
-import type { SqlCompletionColumn } from "@/lib/sql/sqlCompletion";
+import { tableCompletionComment, type SqlCompletionColumn } from "@/lib/sql/sqlCompletion";
 import type { ColumnInfo, IndexInfo } from "@/types/database";
 import type { Ref } from "vue";
 import type { QueryEditorProps } from "./queryEditorTypes";
@@ -29,17 +32,19 @@ interface QueryEditorHoverOptions {
   connectionStore: ReturnType<typeof useConnectionStore>;
   metadata: ReturnType<typeof useQueryEditorCompletionMetadata>;
   createHoverDom: ReturnType<typeof createQueryEditorHoverContent>["createHoverDom"];
+  pinTablePreview?: (target: SqlObjectNavigationTarget, preview: { ddl: string; catalog?: string }) => void;
   semanticCompletionEnabled: boolean;
   maxCompletionTables: number;
 }
 
 export function useQueryEditorHover(options: QueryEditorHoverOptions) {
   const { props, contextMenuOpen, settingsStore, connectionStore, metadata: completionMetadata, createHoverDom } = options;
-  const { ensureColumnsForTable, cachedColumnsByTable, completionCacheKey, getEditorSemanticModel, completionMetadataTarget, mergeCompletionTables, usesLocalOnlyCompletionMetadata, getEditorSqlCompletionContext } = completionMetadata;
+  const { ensureColumnsForTable, getEditorSemanticModel, completionMetadataTarget, mergeCompletionTables, usesLocalOnlyCompletionMetadata, getEditorSqlCompletionContext } = completionMetadata;
   const SEMANTIC_SQL_COMPLETION_ENABLED = options.semanticCompletionEnabled;
   const MAX_COMPLETION_TABLES = options.maxCompletionTables;
   function identifierRangeAt(sql: string, pos: number): { from: number; to: number; text: string } | null {
-    const located = extractQualifiedIdentifierAt(sql, pos);
+    const dialectId = resolveSqlDialectId({ databaseType: props.databaseType, dialect: props.databaseType ? undefined : props.dialect });
+    const located = extractQualifiedIdentifierAt(sql, pos, dialectId);
     if (!located) return null;
     if (located.parts.length === 1 && !located.parts[0].quoted && isSqlKeyword(located.parts[0].value)) return null;
     const text = located.parts.map((part) => quoteIdentifier(part.value)).join(".");
@@ -69,8 +74,7 @@ export function useQueryEditorHover(options: QueryEditorHoverOptions) {
       const matched = await Promise.all(
         origins.map(async (origin) => {
           const reference = referencedTableLikeFromSemanticSource(origin.source);
-          await ensureColumnsForTable(reference, reference);
-          const columns = cachedColumnsByTable.get(completionCacheKey(reference));
+          const columns = await ensureColumnsForTable(reference, reference);
           return columns?.find((candidate) => candidate.name.toLowerCase() === origin.column.toLowerCase()) ?? null;
         }),
       );
@@ -81,9 +85,10 @@ export function useQueryEditorHover(options: QueryEditorHoverOptions) {
   }
 
   async function resolveSqlHoverTooltip(currentView: EditorViewType, pos: number) {
+    const generation = completionMetadata.generation;
     if (!props.connectionId || props.database == null || contextMenuOpen.value) return null;
 
-    const sql = currentView.state.doc.toString();
+    const sql = sqlDocumentText(currentView.state.doc);
     const range = identifierRangeAt(sql, pos);
     if (!range) return null;
 
@@ -134,7 +139,9 @@ export function useQueryEditorHover(options: QueryEditorHoverOptions) {
     const hoverTarget = completionMetadataTarget({
       name: lookup.tableName,
       catalog: props.catalog,
-      database: lookup.database !== props.database ? lookup.database : undefined,
+      // Keep the hovered table's own database so metadata/DDL requests never fall back
+      // to the tab's database (cross-database `b.orders` while tab database `a` is selected).
+      database: lookup.database,
       schema: lookup.schema,
     });
     if (!hoverTarget) return null;
@@ -143,7 +150,9 @@ export function useQueryEditorHover(options: QueryEditorHoverOptions) {
       database: hoverTarget.database,
       schema: hoverTarget.schema,
     };
-    const preferredSchema = props.schema;
+    // MySQL-family engines address `other_db.table` with the selected database
+    // cleared (no schema); the toolbar value must not leak into that lookup.
+    const preferredSchema = lookup.schemaFromQualifier ? hoverScope.schema : props.schema;
     const matchHoverTable = (tables: typeof completionMetadata.cachedTables) =>
       matchHoverTableCandidates(tables, {
         lookups: [qualifiedTableLookup, identifier],
@@ -160,7 +169,7 @@ export function useQueryEditorHover(options: QueryEditorHoverOptions) {
       };
       const searchRemote = async (schema: string | undefined, globalSearch: boolean) => {
         const loadedTables = await connectionStore.listCompletionTables(props.connectionId!, hoverScope.database, tableLookupName, MAX_COMPLETION_TABLES, schema, globalSearch, preferredSchema, hoverScope.catalog);
-        return schema ? scopeHoverTables(loadedTables, { ...hoverScope, schema }) : loadedTables;
+        return scopeHoverTables(loadedTables, schema ? { ...hoverScope, schema } : { ...hoverScope, schema: undefined });
       };
 
       let hoverTables = completionMetadata.cachedTables.filter((table) => (lookup.preferGlobalFirst || !hoverScope.schema ? hoverTableMatchesScope(table, { ...hoverScope, schema: undefined }) : hoverTableMatchesScope(table, hoverScope)));
@@ -182,6 +191,7 @@ export function useQueryEditorHover(options: QueryEditorHoverOptions) {
 
       if (!table && !usesLocalOnlyCompletionMetadata() && !lookup.preferGlobalFirst) {
         const remoteHoverTables = await searchRemote(hoverScope.schema, false);
+        if (generation !== completionMetadata.generation) return null;
         hoverTables = mergeCompletionTables(hoverTables, remoteHoverTables);
         completionMetadata.cachedTables = mergeCompletionTables(completionMetadata.cachedTables, remoteHoverTables);
         table = matchHoverTable(hoverTables);
@@ -189,6 +199,7 @@ export function useQueryEditorHover(options: QueryEditorHoverOptions) {
 
       if (!table && !usesLocalOnlyCompletionMetadata() && lookup.preferGlobalFirst) {
         const remoteHoverTables = await searchRemote(undefined, true);
+        if (generation !== completionMetadata.generation) return null;
         hoverTables = mergeCompletionTables(hoverTables, remoteHoverTables);
         completionMetadata.cachedTables = mergeCompletionTables(completionMetadata.cachedTables, remoteHoverTables);
         table = matchHoverTable(hoverTables);
@@ -201,6 +212,7 @@ export function useQueryEditorHover(options: QueryEditorHoverOptions) {
         table = matchHoverTable(hoverTables);
         if (!table && !usesLocalOnlyCompletionMetadata()) {
           const remoteHoverTables = await searchRemote(undefined, true);
+          if (generation !== completionMetadata.generation) return null;
           hoverTables = mergeCompletionTables(hoverTables, remoteHoverTables);
           completionMetadata.cachedTables = mergeCompletionTables(completionMetadata.cachedTables, remoteHoverTables);
           table = matchHoverTable(hoverTables);
@@ -211,6 +223,9 @@ export function useQueryEditorHover(options: QueryEditorHoverOptions) {
         const hoverDatabase = table.database ?? hoverScope.database;
         const hoverSchema = table.schema ?? hoverScope.schema ?? "";
         const hoverQualifiedName = [hoverScope.catalog, hoverDatabase, hoverSchema, table.name].filter(Boolean).join(".");
+        const databaseType = props.databaseType;
+        const preferences = { includeDdlStorage: settingsStore.editorSettings.includeDdlStorage, compactDdlSql: settingsStore.editorSettings.compactDdlSql, separateDdlIndexes: settingsStore.editorSettings.separateDdlIndexes };
+        const separateIndexes = (databaseType === "oracle" || databaseType === "oceanbase-oracle") && preferences.separateDdlIndexes;
         const objectMetadataRequest = {
           connectionId: props.connectionId,
           queryTimeoutSecs: connectionStore.getConfig(props.connectionId)?.query_timeout_secs,
@@ -219,16 +234,26 @@ export function useQueryEditorHover(options: QueryEditorHoverOptions) {
           tableName: table.name,
           catalog: hoverScope.catalog,
           objectType: sqlObjectNavigationSourceKind(table),
+          separateIndexes,
         };
         let sqlContent: string | undefined;
+        let tableComment = tableCompletionComment(table);
         const formatDialect = props.formatDialect ?? sqlFormatDialectForDbType(props.databaseType);
+        // Kingbase compatibility modes fold identifiers like their mode dialect;
+        // quote stripping must follow that folding (#17260), even when the
+        // caller passed a formatting dialect derived from the physical type.
+        const quoteFoldingDialect = ddlQuoteFoldingDialectFor({
+          connection: props.connectionId ? connectionStore.getConfig(props.connectionId) : undefined,
+          formatDialect: props.formatDialect,
+          databaseType: props.databaseType,
+        });
         let metadataLoadFailed = false;
 
         // The persisted display DDL is canonical across the full-page and hover
         // views. Hover only removes PostgreSQL's appended access-control tail.
         try {
           const { ddl } = await loadObjectDdl(objectMetadataRequest);
-          const rawDdl = ddlForHoverPreview(applyDdlStoragePreference(ddl, props.databaseType, settingsStore.editorSettings.excludeDdlStorage));
+          const rawDdl = ddlForHoverPreview(ddl);
           if (rawDdl && rawDdl.trim()) {
             // A view's display DDL wraps the raw (often single-line) view source
             // in `CREATE ... VIEW ... AS`; the table-oriented reformatter cannot
@@ -238,22 +263,22 @@ export function useQueryEditorHover(options: QueryEditorHoverOptions) {
             const isViewObject = objectMetadataRequest.objectType === "VIEW" || objectMetadataRequest.objectType === "MATERIALIZED_VIEW";
             const formatted = isViewObject ? await formatSqlForDisplay(rawDdl, formatDialect, settingsStore.editorSettings.sqlFormatter) : reformatHoverDdl(rawDdl, quoteQualifiedName(hoverQualifiedName));
             const unqualified = applyDdlDatabaseQualifier(formatted, formatDialect, props.databaseType, settingsStore.editorSettings.generateSqlIncludeDatabaseName, hoverDatabase, props.catalog);
-            sqlContent = settingsStore.editorSettings.generateSqlQuoteIdentifiers ? unqualified : omitDdlIdentifierQuotes(unqualified, formatDialect);
+            sqlContent = settingsStore.editorSettings.generateSqlQuoteIdentifiers ? unqualified : omitDdlIdentifierQuotes(unqualified, quoteFoldingDialect);
           }
         } catch (error) {
+          if (separateIndexes) metadataLoadFailed = true;
           console.warn(`[DBX] Failed to load table DDL for ${hoverDatabase}.${hoverSchema}.${table.name}:`, error);
         }
 
         // Fallback path: rebuild the DDL from cached table metadata when the
         // backend DDL is unavailable (empty result or request failure).
-        if (!sqlContent) {
+        if (!sqlContent && !separateIndexes) {
           let fullColumns: ColumnInfo[] = [];
           let fullIndexes: IndexInfo[] = [];
-          let tableComment: string | undefined;
           try {
             const [columnsResult, indexesResult] = await Promise.all([
-              loadObjectMetadataFacet(objectMetadataRequest, "columns", () => api.getColumns(props.connectionId!, hoverDatabase, hoverSchema, table.name, hoverScope.catalog)),
-              loadObjectMetadataFacet(objectMetadataRequest, "indexes", () => api.listIndexes(props.connectionId!, hoverDatabase, hoverSchema, table.name, hoverScope.catalog)).catch(() => ({ value: [] as IndexInfo[], cacheStatus: "remote" as const })),
+              loadObjectMetadataFacet(objectMetadataRequest, "columns", () => tableReads.getColumns(props.connectionId!, hoverDatabase, hoverSchema, table.name, hoverScope.catalog)),
+              loadObjectMetadataFacet(objectMetadataRequest, "indexes", () => tableReads.listIndexes(props.connectionId!, hoverDatabase, hoverSchema, table.name, hoverScope.catalog)).catch(() => ({ value: [] as IndexInfo[], cacheStatus: "remote" as const })),
             ]);
             fullColumns = columnsResult.value;
             fullIndexes = indexesResult.value;
@@ -264,7 +289,7 @@ export function useQueryEditorHover(options: QueryEditorHoverOptions) {
           if (!metadataLoadFailed) {
             try {
               const commentResult = await loadObjectMetadataFacet(objectMetadataRequest, "comment", () => api.getTableComment(props.connectionId!, hoverDatabase, hoverSchema, table.name, hoverScope.catalog));
-              if (commentResult.value) tableComment = commentResult.value;
+              tableComment = commentResult.value?.trim() || tableComment;
             } catch (error) {
               console.warn(`[DBX] Failed to load table comment for ${hoverDatabase}.${hoverSchema}.${table.name}:`, error);
             }
@@ -272,18 +297,35 @@ export function useQueryEditorHover(options: QueryEditorHoverOptions) {
           if (fullColumns.length > 0) {
             sqlContent = buildHoverTableSql(quoteQualifiedName(hoverQualifiedName), fullColumns, fullIndexes, tableComment);
             sqlContent = applyDdlDatabaseQualifier(sqlContent, formatDialect, props.databaseType, settingsStore.editorSettings.generateSqlIncludeDatabaseName, hoverDatabase, props.catalog);
-            if (!settingsStore.editorSettings.generateSqlQuoteIdentifiers) sqlContent = omitDdlIdentifierQuotes(sqlContent, formatDialect);
+            if (!settingsStore.editorSettings.generateSqlQuoteIdentifiers) sqlContent = omitDdlIdentifierQuotes(sqlContent, quoteFoldingDialect);
             metadataLoadFailed = false;
           }
         }
+        if (sqlContent) sqlContent = applyDdlTextPreferences(sqlContent, databaseType, preferences);
+        else if (separateIndexes) metadataLoadFailed = true;
         // Re-check after async metadata load — the context menu may have opened
         // while the DDL request was in flight, and we must not display a hover
         // tooltip on top of an open context menu.
-        if (contextMenuOpen.value) return null;
+        if (
+          contextMenuOpen.value ||
+          props.connectionId !== objectMetadataRequest.connectionId ||
+          props.databaseType !== databaseType ||
+          settingsStore.editorSettings.includeDdlStorage !== preferences.includeDdlStorage ||
+          settingsStore.editorSettings.compactDdlSql !== preferences.compactDdlSql ||
+          settingsStore.editorSettings.separateDdlIndexes !== preferences.separateDdlIndexes
+        )
+          return null;
         return {
           pos: range.from,
           end: range.to,
-          create: () => createHoverDom(table.name, sqlObjectHoverDetail(table), sqlContent, metadataLoadFailed ? ["[DBX] Failed to load table structure — check connection"] : undefined),
+          create: () => {
+            const detail = [sqlObjectHoverDetail(table), tableComment].filter(Boolean).join("\n");
+            const rows = metadataLoadFailed ? ["[DBX] Failed to load table structure — check connection"] : undefined;
+            const ddl = sqlContent;
+            const pin = options.pinTablePreview;
+            if (!pin || !ddl) return createHoverDom(table.name, detail, ddl, rows);
+            return createHoverDom(table.name, detail, ddl, rows, () => pin({ ...table, database: hoverDatabase, schema: hoverSchema }, { ddl, catalog: hoverScope.catalog }));
+          },
         };
       }
 
@@ -299,8 +341,8 @@ export function useQueryEditorHover(options: QueryEditorHoverOptions) {
             ...(refTable.schema ? { schema: refTable.schema } : {}),
           })) ?? [];
         if (columns.length === 0) {
-          await ensureColumnsForTable(refTable);
-          columns.push(...(cachedColumnsByTable.get(completionCacheKey(refTable)) ?? []));
+          columns.push(...(await ensureColumnsForTable(refTable)));
+          if (generation !== completionMetadata.generation) return null;
         }
         const column = columns.find((col) => col.name.toLowerCase() === name.toLowerCase());
         if (!column) continue;

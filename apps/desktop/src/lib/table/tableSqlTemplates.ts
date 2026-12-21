@@ -1,4 +1,5 @@
 import type { ColumnInfo, DatabaseType } from "@/types/database";
+import type { SqlFormatterCase } from "@/lib/sql/sqlFormatterConfig";
 import { metricRangeQuery, qualifiedTableName, quoteTableDataIdentifier, quoteTableIdentifierIfNeeded } from "@/lib/table/tableSelectSql";
 
 export interface TableSqlTemplateOptions {
@@ -9,8 +10,13 @@ export interface TableSqlTemplateOptions {
   catalog?: string;
   database?: string;
   includeDatabaseName?: boolean;
+  /** Connection default schema; the PostgreSQL family qualifies tables outside it (#13235). */
+  defaultSchema?: string;
   /** Omit optional identifier quotes while retaining quotes required by the dialect. */
   quoteIdentifiers?: boolean;
+  /** Identifier-folding dialect for the unquoted setting (connection compatibility mode, #17260). */
+  quoteFoldingDatabaseType?: DatabaseType;
+  keywordCase?: SqlFormatterCase;
   tableName: string;
   columns?: ColumnInfo[];
   tableType?: string;
@@ -37,11 +43,19 @@ export function buildTableSelectTemplate(options: TableSqlTemplateOptions): stri
   if (options.databaseType === "victoriametrics") return metricRangeQuery(options.tableName);
   const tableName = templateTableName(options);
   const columns = options.columns ?? [];
+  const lower = options.keywordCase === "lower";
+  const selectKw = lower ? "select" : "SELECT";
+  const fromKw = lower ? "from" : "FROM";
   if (!columns.length) {
-    return `SELECT *\nFROM ${tableName};`;
+    return `${selectKw} *\n${fromKw} ${tableName};`;
   }
   const selectColumns = columns.map((column) => templateIdentifier(options, column.name));
-  return `SELECT ${selectColumns.join(", ")}\nFROM ${tableName};`;
+  return `${selectKw} ${selectColumns.join(", ")}\n${fromKw} ${tableName};`;
+}
+
+export function buildColumnSelectTemplate(options: TableSqlTemplateOptions, columnName: string): string {
+  const lower = options.keywordCase === "lower";
+  return `${lower ? "select" : "SELECT"} *\n${lower ? "from" : "FROM"} ${templateTableName(options)}\n${lower ? "where" : "WHERE"} ${templateIdentifier(options, columnName)} = '';`;
 }
 
 export function buildTableInsertTemplate(options: TableSqlTemplateOptions): string {
@@ -153,14 +167,17 @@ function templateTableName(options: TableSqlTemplateOptions): string {
     catalog: options.catalog,
     database: options.database,
     includeDatabaseName: options.includeDatabaseName,
+    defaultSchema: options.defaultSchema,
     quoteIdentifiers: options.quoteIdentifiers,
+    quoteFoldingDatabaseType: options.quoteFoldingDatabaseType,
     schema: options.schema,
     tableName: options.tableName,
   });
 }
 
 function templateIdentifier(options: TableSqlTemplateOptions, name: string): string {
-  return options.quoteIdentifiers === false ? quoteTableIdentifierIfNeeded(options.databaseType, name, options.identifierQuote) : quoteTableDataIdentifier(options.databaseType, name, options.identifierQuote);
+  if (options.quoteIdentifiers === false) return quoteTableIdentifierIfNeeded(options.quoteFoldingDatabaseType ?? options.databaseType, name, options.identifierQuote);
+  return quoteTableDataIdentifier(options.databaseType, name, options.identifierQuote);
 }
 
 function buildWhereClause(options: TableSqlTemplateOptions, primaryKeys: ColumnInfo[]): string {
