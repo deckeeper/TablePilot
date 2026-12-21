@@ -586,10 +586,32 @@ fn ensure_parent_dir(path: &str) -> Result<(), String> {
 }
 
 fn is_network_path(path: &str) -> bool {
-    path.starts_with("\\\\") || path.starts_with("//") || path.contains("wsl.localhost") || path.contains("wsl$")
+    let normalized = path.replace('/', "\\");
+    let is_verbatim_unc = normalized.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("\\\\?\\UNC\\"));
+    is_verbatim_unc
+        || (normalized.starts_with("\\\\") && !normalized.starts_with("\\\\?\\"))
+        || normalized.contains("wsl.localhost")
+        || normalized.contains("wsl$")
+}
+
+/// `\\?\UNC\server\share` (or the `/`-separated spelling, as produced by
+/// Windows `canonicalize()`) cannot be embedded in a `file:` URI as-is: the
+/// verbatim `?` would be parsed as the query separator and shred the share
+/// name. Restore the plain `\\server\share` form first; any other path is
+/// returned unchanged.
+fn restore_plain_unc_path(path: &str) -> String {
+    let is_verbatim_unc =
+        path.get(..8).is_some_and(|prefix| prefix.replace('/', "\\").eq_ignore_ascii_case("\\\\?\\UNC\\"));
+    if !is_verbatim_unc {
+        return path.to_string();
+    }
+    let share = path[8..].replace('/', "\\");
+    format!("\\\\{share}")
 }
 
 fn sqlite_network_path_uri(path: &str) -> String {
+    let restored = restore_plain_unc_path(path);
+    let path = restored.as_str();
     let (path_and_query, fragment) =
         path.split_once('#').map_or((path, None), |(prefix, suffix)| (prefix, Some(suffix)));
     let (file_path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
@@ -984,6 +1006,42 @@ mod tests {
     }
 
     #[test]
+    fn windows_verbatim_paths_are_only_network_when_they_are_unc() {
+        assert!(!is_network_path(r"\\?\C:\Users\app\AppData\Roaming\com.dbx.app\dbx.db"));
+        assert!(!is_network_path(r"//?/C:/Users/app/AppData/Roaming/com.dbx.app/dbx.db"));
+        assert!(is_network_path(r"\\?\UNC\server\share\dbx.db"));
+        assert!(is_network_path(r"//?/UNC/server/share/dbx.db"));
+    }
+
+    #[test]
+    fn sqlite_network_path_uri_restores_verbatim_unc_prefixes() {
+        assert_eq!(sqlite_network_path_uri(r"\\?\UNC\server\share\dbx.db"), r"file:\\server\share\dbx.db?nolock=1");
+        assert_eq!(sqlite_network_path_uri("//?/UNC/server/share/dbx.db"), r"file:\\server\share\dbx.db?nolock=1");
+        assert_eq!(sqlite_network_path_uri(r"\\?\unc\Server\Share\dbx.db"), r"file:\\Server\Share\dbx.db?nolock=1");
+    }
+
+    #[test]
+    fn sqlite_network_path_uri_keeps_query_after_verbatim_unc_restore() {
+        assert_eq!(
+            sqlite_network_path_uri(r"\\?\UNC\server\share\dbx.db?mode=ro"),
+            r"file:\\server\share\dbx.db?mode=ro&nolock=1"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn verbatim_windows_paths_open_as_local_sqlite_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let database_path = std::fs::canonicalize(directory.path()).unwrap().join("dbx.db");
+        let database_path = database_path.to_string_lossy();
+
+        assert!(database_path.starts_with(r"\\?\"));
+        let database = connect_path_create_if_missing(&database_path).await.unwrap();
+        drop(database);
+        assert!(directory.path().join("dbx.db").is_file());
+    }
+
+    #[test]
     fn normalize_if_to_iif_basic() {
         assert_eq!(normalize_sqlite_sql("SELECT if(1, 'a', 'b')"), "SELECT IIF(1, 'a', 'b')");
         assert_eq!(normalize_sqlite_sql("SELECT if(1, if(0, 'x', 'y'), 'b')"), "SELECT IIF(1, IIF(0, 'x', 'y'), 'b')");
@@ -1026,6 +1084,92 @@ mod tests {
     #[test]
     fn normalize_if_with_spaces_before_paren() {
         assert_eq!(normalize_sqlite_sql("SELECT if  (1, 'a', 'b')"), "SELECT IIF  (1, 'a', 'b')");
+    }
+
+    #[test]
+    fn normalize_function_aliases_case_insensitively() {
+        assert_eq!(
+            normalize_sqlite_sql("SELECT IF(1, 2, 3), If(1, 2, 3), SuBsTrInG('hello', 1, 2)"),
+            "SELECT IIF(1, 2, 3), IIF(1, 2, 3), substr('hello', 1, 2)"
+        );
+    }
+
+    #[test]
+    fn normalize_preserves_unicode_content() {
+        let sql = "SELECT if(1, '中文', '测试'), substring('数据库', 1, 2)";
+
+        assert_eq!(normalize_sqlite_sql(sql), "SELECT IIF(1, '中文', '测试'), substr('数据库', 1, 2)");
+    }
+
+    #[test]
+    fn normalize_preserves_non_alias_identifiers() {
+        for sql in [
+            "",
+            "i",
+            "sub",
+            "substring",
+            "SELECT if_value FROM t",
+            "SELECT substring_value FROM t",
+            "SELECT my_if(1)",
+            "SELECT t.if(1)",
+            "SELECT ifx(1)",
+            "SELECT substringx(1)",
+        ] {
+            assert_eq!(normalize_sqlite_sql(sql), sql);
+        }
+    }
+
+    #[test]
+    fn normalize_alias_with_large_whitespace() {
+        let whitespace = " \n\t".repeat(4096);
+        let sql = format!("SELECT IF{whitespace}(1, 2, 3)");
+        let expected = format!("SELECT IIF{whitespace}(1, 2, 3)");
+
+        assert_eq!(normalize_sqlite_sql(&sql), expected);
+    }
+
+    #[test]
+    fn normalize_preserves_large_formatted_in_list() {
+        let values: Vec<String> = (1..=1500).map(|i| format!("'{:05}{}'", i, "x".repeat(54))).collect();
+        let prefix = format!("SELECT sqlite_version() AS sqlite_version WHERE {} IN (", values[0]);
+        let wide = format!("{}{});", prefix, values.join(&format!(",\n{}", " ".repeat(26))));
+        let compact = format!("{}{});", prefix, values.join(","));
+
+        assert_eq!(normalize_sqlite_sql(&wide), wide);
+        assert_eq!(normalize_sqlite_sql(&compact), compact);
+    }
+
+    #[test]
+    fn sqlite_function_aliases_are_ascii() {
+        // `matches_sqlite_function_alias` indexes `chars` by `alias.len()`, which
+        // is the char count only while aliases stay ASCII; see the helper's doc.
+        assert!(SQLITE_FUNCTION_ALIASES.iter().all(|(source, _)| source.is_ascii()));
+    }
+
+    /// Manual benchmark for issue #17014 (the O(n²) suffix copying this replaced).
+    /// Prints timings only: wall-clock thresholds on shared CI runners are flaky,
+    /// so this stays `#[ignore]`d and is run by hand for PR evidence.
+    #[test]
+    #[ignore]
+    fn normalize_bench_large_in_lists() {
+        for count in [100usize, 500, 1500, 3000, 10000] {
+            let values: Vec<String> = (1..=count).map(|i| format!("'{:05}{}'", i, "x".repeat(54))).collect();
+            let prefix = format!("SELECT sqlite_version() AS sqlite_version WHERE {} IN (", values[0]);
+            let wide = format!("{}{});", prefix, values.join(&format!(",\n{}", " ".repeat(26))));
+            let compact = format!("{}{});", prefix, values.join(","));
+
+            let started = std::time::Instant::now();
+            let normalized_wide = normalize_sqlite_sql(&wide);
+            let wide_elapsed = started.elapsed();
+
+            let started = std::time::Instant::now();
+            let normalized_compact = normalize_sqlite_sql(&compact);
+            let compact_elapsed = started.elapsed();
+
+            assert_eq!(normalized_wide, wide);
+            assert_eq!(normalized_compact, compact);
+            println!("count={count} wide={wide_elapsed:?} compact={compact_elapsed:?}");
+        }
     }
 
     #[test]
@@ -2516,6 +2660,7 @@ pub async fn list_indexes(pool: &SqliteHandle, schema: &str, table: &str) -> Res
                 })
                 .collect();
             indexes.push(IndexInfo {
+                owner: None,
                 key_directions: Vec::new(),
                 visibility: None,
                 key_metadata_complete: false,
@@ -2575,6 +2720,7 @@ pub async fn list_indexes(pool: &SqliteHandle, schema: &str, table: &str) -> Res
                     .collect::<Vec<_>>();
 
                 indexes.push(IndexInfo {
+                    owner: None,
                     key_directions: Vec::new(),
                     visibility: None,
                     key_metadata_complete: false,
@@ -2685,6 +2831,7 @@ pub async fn list_triggers(pool: &SqliteHandle, schema: &str, table: &str) -> Re
                     valid: None,
                     comment: None,
                     created_at: None,
+                    oracle_metadata: None,
                     statement: if sql_text.is_empty() { None } else { Some(sql_text) },
                 }
             })
@@ -2730,6 +2877,7 @@ pub async fn list_triggers(pool: &SqliteHandle, schema: &str, table: &str) -> Re
                         valid: None,
                         comment: None,
                         created_at: None,
+                        oracle_metadata: None,
                         statement: sql_text,
                     })
                 })
@@ -2772,6 +2920,20 @@ fn sqlite_statement_returns_rows(sql: &str) -> bool {
 }
 
 const SQLITE_FUNCTION_ALIASES: &[(&str, &str)] = &[("if", "IIF"), ("substring", "substr")];
+
+/// Whether `alias` occurs case-insensitively at `start`.
+///
+/// Matching is limited to the alias length so the rest of the SQL is never
+/// copied or lowercased; aliases are ASCII, so `alias.len()` is also the char
+/// count. Comparing the whole suffix here made normalization quadratic on
+/// statements with many boundaries (each indentation space qualifies).
+fn matches_sqlite_function_alias(chars: &[char], start: usize, alias: &str) -> bool {
+    let Some(candidate) = chars.get(start..start + alias.len()) else {
+        return false;
+    };
+
+    candidate.iter().zip(alias.chars()).all(|(actual, expected)| actual.eq_ignore_ascii_case(&expected))
+}
 
 fn normalize_sqlite_sql(sql: &str) -> String {
     let mut result = String::with_capacity(sql.len());
@@ -2826,24 +2988,27 @@ fn normalize_sqlite_sql(sql: &str) -> String {
         let boundary = !prev.is_alphanumeric() && prev != '_' && prev != '.';
 
         if boundary {
-            let remaining: String = chars[i..].iter().collect();
-            let remaining_lower = remaining.to_lowercase();
-
             let mut matched = false;
             for (source, replacement) in SQLITE_FUNCTION_ALIASES {
-                if remaining_lower.starts_with(*source) && chars.get(i + source.len()) != Some(&'_') {
-                    let mut j = i + source.len();
-                    while j < len && chars[j].is_whitespace() {
-                        j += 1;
-                    }
-                    if j < len && chars[j] == '(' {
-                        let whitespace: String = chars[i + source.len()..j].iter().collect();
-                        result.push_str(replacement);
-                        result.push_str(&whitespace);
-                        i = j;
-                        matched = true;
-                        break;
-                    }
+                if !matches_sqlite_function_alias(&chars, i, source) {
+                    continue;
+                }
+
+                let end = i + source.len();
+                if chars.get(end) == Some(&'_') {
+                    continue;
+                }
+
+                let mut j = end;
+                while j < len && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j < len && chars[j] == '(' {
+                    result.push_str(replacement);
+                    result.extend(chars[end..j].iter().copied());
+                    i = j;
+                    matched = true;
+                    break;
                 }
             }
             if matched {
@@ -2886,8 +3051,23 @@ pub async fn execute_query_with_max_rows_progress(
     progress_clock: std::sync::Arc<crate::execution::StreamProgressClock>,
     timeout: Option<std::time::Duration>,
 ) -> Result<QueryResult, String> {
+    execute_query_with_max_rows_progress_and_foreign_key_policy(pool, sql, max_rows, progress_clock, timeout, false)
+        .await
+}
+
+pub async fn execute_query_with_max_rows_progress_and_foreign_key_policy(
+    pool: &SqliteHandle,
+    sql: &str,
+    max_rows: Option<usize>,
+    progress_clock: std::sync::Arc<crate::execution::StreamProgressClock>,
+    timeout: Option<std::time::Duration>,
+    skip_foreign_key_checks: bool,
+) -> Result<QueryResult, String> {
     let sql = normalize_sqlite_sql(sql);
     if let Some(worker) = pool.worker() {
+        if skip_foreign_key_checks {
+            return Err("Skipping foreign key checks requires a local SQLite connection".to_string());
+        }
         // The sidecar worker returns the whole result in one RPC and exposes no
         // incremental progress, so keep the original wall-clock budget.
         return crate::execution::wait_for_query_opt(None, timeout, worker.query(&sql, max_rows)).await;
@@ -2897,9 +3077,17 @@ pub async fn execute_query_with_max_rows_progress(
     let clock_for_query = progress_clock.clone();
     crate::execution::await_stream_with_progress_timeout(
         async move {
-            tokio::task::spawn_blocking(move || execute_query_blocking(&pool, &sql, max_rows, Some(&clock_for_query)))
-                .await
-                .map_err(|e| e.to_string())?
+            tokio::task::spawn_blocking(move || {
+                execute_query_blocking_with_foreign_key_policy(
+                    &pool,
+                    &sql,
+                    max_rows,
+                    Some(&clock_for_query),
+                    skip_foreign_key_checks,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?
         },
         timeout,
         progress_clock,
@@ -2909,18 +3097,75 @@ pub async fn execute_query_with_max_rows_progress(
     .await
 }
 
+struct SqliteForeignKeyGuard<'a> {
+    conn: &'a mut Connection,
+    restore_enabled: bool,
+}
+
+impl<'a> SqliteForeignKeyGuard<'a> {
+    fn enter(conn: &'a mut Connection, skip_foreign_key_checks: bool) -> Result<Self, String> {
+        if !skip_foreign_key_checks {
+            return Ok(Self { conn, restore_enabled: false });
+        }
+        let enabled: i64 = conn
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .map_err(|e| format!("Failed to inspect SQLite foreign_keys state: {e}"))?;
+        if enabled == 0 {
+            return Ok(Self { conn, restore_enabled: false });
+        }
+        if !conn.is_autocommit() {
+            return Err(
+                "Cannot disable SQLite foreign key checks while a transaction is active on the target connection"
+                    .to_string(),
+            );
+        }
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .map_err(|e| format!("Failed to disable SQLite foreign_keys: {e}"))?;
+        Ok(Self { conn, restore_enabled: true })
+    }
+
+    fn restore(mut self) -> Result<(), String> {
+        if self.restore_enabled {
+            self.restore_enabled = false;
+            self.conn
+                .execute_batch("PRAGMA foreign_keys = ON;")
+                .map_err(|e| format!("Failed to restore SQLite foreign_keys: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SqliteForeignKeyGuard<'_> {
+    fn drop(&mut self) {
+        if self.restore_enabled {
+            let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
+        }
+    }
+}
+
 fn execute_query_blocking(
     pool: &SqliteHandle,
     sql: &str,
     max_rows: Option<usize>,
     progress_clock: Option<&crate::execution::StreamProgressClock>,
 ) -> Result<QueryResult, String> {
+    execute_query_blocking_with_foreign_key_policy(pool, sql, max_rows, progress_clock, false)
+}
+
+fn execute_query_blocking_with_foreign_key_policy(
+    pool: &SqliteHandle,
+    sql: &str,
+    max_rows: Option<usize>,
+    progress_clock: Option<&crate::execution::StreamProgressClock>,
+    skip_foreign_key_checks: bool,
+) -> Result<QueryResult, String> {
     let start = Instant::now();
     let row_limit = query_result_row_limit(max_rows);
 
     pool.with_connection(|conn| {
-        if sqlite_statement_returns_rows(sql) {
-            let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let fk_guard = SqliteForeignKeyGuard::enter(conn, skip_foreign_key_checks)?;
+        let query_result = if sqlite_statement_returns_rows(sql) {
+            let mut stmt = fk_guard.conn.prepare(sql).map_err(|e| e.to_string())?;
             let columns = stmt.column_names().iter().map(|name| name.to_string()).collect::<Vec<_>>();
             let column_decl_types =
                 stmt.columns().iter().map(|column| column.decl_type().map(str::to_string)).collect::<Vec<_>>();
@@ -2949,11 +3194,13 @@ fn execute_query_blocking(
                 result_rows.truncate(row_limit);
             }
 
-            Ok(QueryResult {
+            QueryResult {
                 columns,
                 column_types: Vec::new(),
+                deferred_large_value_cells: Vec::new(),
                 column_sortables: vec![],
                 spatial_columns: vec![],
+                raw_key_cells: Vec::new(),
                 spatial_values: vec![],
                 rows: result_rows,
                 affected_rows: 0,
@@ -2965,17 +3212,19 @@ fn execute_query_blocking(
                 has_more: false,
                 elasticsearch_raw_body: None,
                 messages: Vec::new(),
-            })
+            }
         } else {
-            conn.execute_batch(sql).map_err(|e| e.to_string())?;
-            Ok(QueryResult {
+            fk_guard.conn.execute_batch(sql).map_err(|e| e.to_string())?;
+            QueryResult {
                 columns: vec![],
                 column_types: Vec::new(),
+                deferred_large_value_cells: Vec::new(),
                 column_sortables: vec![],
                 spatial_columns: vec![],
+                raw_key_cells: Vec::new(),
                 spatial_values: vec![],
                 rows: vec![],
-                affected_rows: conn.changes(),
+                affected_rows: fk_guard.conn.changes(),
                 execution_time_ms: start.elapsed().as_millis(),
                 server_execute_time_us: None,
                 query_timings_ms: None,
@@ -2984,8 +3233,10 @@ fn execute_query_blocking(
                 has_more: false,
                 elasticsearch_raw_body: None,
                 messages: Vec::new(),
-            })
-        }
+            }
+        };
+        fk_guard.restore()?;
+        Ok(query_result)
     })
 }
 

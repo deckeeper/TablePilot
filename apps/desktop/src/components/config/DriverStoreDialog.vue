@@ -14,6 +14,7 @@ import DriverStoreAgentRow from "@/components/config/DriverStoreAgentRow.vue";
 import AgentOfflineExportDialog from "@/components/config/AgentOfflineExportDialog.vue";
 import { useToast } from "@/composables/useToast";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
+import { createBrowserFilePicker } from "@/lib/common/browserFilePicker";
 import { uuid } from "@/lib/common/utils";
 import { countAvailableDriverUpdates } from "@/lib/connection/agentDriverUpdateBadge";
 import type { JdbcDriverInfo, JdbcLocalBundleInfo, JdbcMavenBundleInfo, JdbcPluginStatus } from "@/types/database";
@@ -24,6 +25,7 @@ import {
   addDriverInstallQueue,
   driverInstallProgressChannel,
   driverInstallProgressPercent,
+  formatDriverInstallProgressText,
   isDriverInstallCanceledError,
   isDriverInstallCancellationTarget,
   isDriverInstallProgressForOperation,
@@ -86,6 +88,7 @@ const driverStoreTab = computed({
 import { useSettingsStore } from "@/stores/settingsStore";
 import type { DriverStorePathInfo } from "@/lib/backend/api";
 import { driverRuntimeProtocolLabel } from "./driverRuntimeDisplay";
+import { showsInstalledJreRows } from "@/lib/driverStore/javaRuntimePanel";
 const settingsStore = useSettingsStore();
 
 type DriverStoreDirKind = "plugin" | "agent";
@@ -182,8 +185,7 @@ async function applyDriverStoreDir(kind: DriverStoreDirKind, newDir: string | nu
     };
     toast(t("driverStore.driverStoreDirSuccess", { target }));
     // Restart the app to use the new paths
-    const { relaunch } = await import("@tauri-apps/plugin-process");
-    relaunch();
+    await api.relaunchApp();
   } catch (e: any) {
     toast(t("driverStore.driverStoreDirMigrationFailed", { error: backendError(e) }), 5000);
   } finally {
@@ -244,15 +246,7 @@ const installedJres = computed(() => {
 });
 
 function formatProgressText(p: DriverInstallProgress | null | undefined): string {
-  if (!p) return "";
-  if (p.step === "jre-extract") return t("driverStore.progressJreExtract");
-  if (p.step === "jdbc-plugin-extract") return t("driverStore.progressJdbcPluginExtract");
-  const label = p.step === "jre" ? t("driverStore.progressDownloadJre") : p.step === "jdbc-plugin" ? t("driverStore.progressDownloadJdbcPlugin") : t("driverStore.progressDownloadDriver");
-  if (!p.total) return `${label}...`;
-  const pct = Math.round(((p.downloaded ?? 0) / p.total) * 100);
-  const dl = formatSize(p.downloaded ?? 0);
-  const total = formatSize(p.total);
-  return `${label}  ${dl} / ${total}  (${pct}%)`;
+  return formatDriverInstallProgressText(p, t);
 }
 
 function getAgentProgressText(dbType: string): string {
@@ -665,7 +659,7 @@ async function openOfflineExportDialog() {
   }
 }
 
-async function exportOfflinePackage(driverKeys: string[]) {
+async function exportOfflinePackage(driverKeys: string[], includeJres = true) {
   if (isWeb || agentExportImportBlocked.value || driverKeys.length === 0) return;
   const platform = offlineExportPreview.value?.platform ?? "current-platform";
   await runAgentOfflineExportAction({
@@ -681,6 +675,7 @@ async function exportOfflinePackage(driverKeys: string[]) {
         filters: [{ name: "ZIP", extensions: ["zip"] }],
       });
     },
+    includeJres,
     exportPackage: api.exportAgentsOffline,
     onSuccess: ({ destination, result }) => {
       offlineExportDialogOpen.value = false;
@@ -700,41 +695,14 @@ async function exportOfflinePackage(driverKeys: string[]) {
 }
 
 function chooseWebOfflineZip(): Promise<File | null> {
-  return new Promise((resolve) => {
-    const input = document.createElement("input");
-    input.type = "file";
-    input.accept = ".zip,.tar.zst";
-    input.onchange = () => resolve(input.files?.[0] ?? null);
-    input.click();
-  });
+  return chooseWebFile(".zip,.tar.zst");
 }
 
-function chooseWebFiles(accept: string, multiple: boolean): Promise<File[] | null> {
-  return new Promise((resolve) => {
-    const input = document.createElement("input");
-    input.type = "file";
-    input.accept = accept;
-    input.multiple = multiple;
-    input.onchange = () => {
-      const files = input.files;
-      if (!files || files.length === 0) {
-        resolve(null);
-        return;
-      }
-      resolve(Array.from(files));
-    };
-    input.click();
-  });
-}
+const driverPicker = createBrowserFilePicker();
 
-function chooseWebFile(accept: string): Promise<File | null> {
-  return new Promise((resolve) => {
-    const input = document.createElement("input");
-    input.type = "file";
-    input.accept = accept;
-    input.onchange = () => resolve(input.files?.[0] ?? null);
-    input.click();
-  });
+async function chooseWebFile(accept: string): Promise<File | null> {
+  const [file] = await driverPicker.pick(accept);
+  return file ?? null;
 }
 
 async function importOfflineZip() {
@@ -796,14 +764,26 @@ async function importDriverFile(driver: AgentDriverInfo) {
     await importJdbcDrivers();
     return;
   }
-  const blockers = await api.checkAgentUpdateBlockers([dbType]);
-  if (blockers.length > 0) {
-    toast(t("driverStore.driverUpdateBlocked", { labels: driverUpdateBlockedMessage(blockers) }));
-    return;
-  }
   const label = driverLabel(dbType);
   const requiresJavaRuntime = driverRequiresJavaRuntime(driver);
   const isWindows = navigator.userAgent.toLowerCase().includes("windows");
+  let webFile: File | null = null;
+  try {
+    if (isWeb) {
+      // WebKitGTK drops user activation across the blocker request. Pick
+      // synchronously, then check immediately before uploading the file.
+      webFile = await chooseWebFile(webDriverImportAccept(requiresJavaRuntime, isWindows));
+      if (!webFile || agentPackageBusy.value) return;
+    }
+    const blockers = await api.checkAgentUpdateBlockers([dbType]);
+    if (blockers.length > 0) {
+      toast(t("driverStore.driverUpdateBlocked", { labels: driverUpdateBlockedMessage(blockers) }));
+      return;
+    }
+  } catch (e: any) {
+    toast(t("driverStore.driverImportFailed", { label, error: backendError(e) }));
+    return;
+  }
   const installSelectedFile = async (selected: string | File) => {
     if (isOfflineDriverPackage(selected)) {
       activeAgentOperationId.value = uuid();
@@ -834,12 +814,8 @@ async function importDriverFile(driver: AgentDriverInfo) {
       importingDriver.value = null;
     }
   };
-  if (isWeb) {
-    // Native release assets have no extension on macOS/Linux, so do not apply
-    // a browser accept filter that would make the correct file unselectable.
-    const file = await chooseWebFile(webDriverImportAccept(requiresJavaRuntime, isWindows));
-    if (!file) return;
-    await runSelectedFileImport(file);
+  if (webFile) {
+    await runSelectedFileImport(webFile);
     return;
   }
   const { open } = await import("@tauri-apps/plugin-dialog");
@@ -1377,8 +1353,8 @@ async function importJdbcDriverPaths(paths: string[]) {
 
 async function importJdbcDrivers() {
   if (isWeb) {
-    const files = await chooseWebFiles(".jar", true);
-    if (!files || !files.length) return;
+    const files = await driverPicker.pick(".jar", true);
+    if (!files.length) return;
     try {
       jdbcDrivers.value = await api.importJdbcDrivers(files);
       jdbcLocalBundles.value = await api.listJdbcLocalBundles();
@@ -1510,6 +1486,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  driverPicker.cancel();
   window.removeEventListener(COMPONENT_DRIVER_UPDATES_CHANGED_EVENT, handleComponentDriverUpdatesChanged);
   unlisten?.();
   stopDriverRuntimePolling();
@@ -1602,7 +1579,7 @@ watch(driverStoreTab, (tab) => {
                 </Button>
               </div>
 
-              <div v-if="installedJres.length > 0" class="divide-y rounded-lg border bg-background/50">
+              <div v-if="showsInstalledJreRows(javaRuntimeConfig.mode, installedJres.length)" class="divide-y rounded-lg border bg-background/50">
                 <div v-for="jre in installedJres" :key="jre.key" class="flex items-center justify-between gap-3 px-3 py-2.5">
                   <div class="min-w-0">
                     <div class="text-sm font-medium">{{ t("driverStore.jreRuntimeTitle", { jre: jre.key }) }}</div>
