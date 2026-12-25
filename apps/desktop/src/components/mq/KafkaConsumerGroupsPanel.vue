@@ -1,14 +1,18 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { formatError } from "@/lib/backend/errorUtils";
-import { mqGetKafkaConsumerGroupSnapshot } from "@/lib/backend/api";
-import type { KafkaConsumerGroupSummary } from "@/types/mq";
+import { mqDeleteSubscription, mqGetKafkaConsumerGroupSnapshot } from "@/lib/backend/api";
+import DangerConfirmDialog from "@/components/editor/DangerConfirmDialog.vue";
+import type { KafkaConsumerGroupSummary, KafkaConsumerGroupPartitionLag } from "@/types/mq";
 import MqPanelToolbar from "./shared/MqPanelToolbar.vue";
 import MqSearchInput from "./shared/MqSearchInput.vue";
+import KafkaTableBody from "./shared/KafkaTableBody.vue";
 
 interface Props {
   connectionId: string;
+  readOnly?: boolean;
+  confirmWrite?: (operation: string) => Promise<boolean>;
 }
 
 const props = defineProps<Props>();
@@ -17,11 +21,16 @@ const emit = defineEmits<{
 }>();
 const { t } = useI18n();
 
-const groups = ref<KafkaConsumerGroupSummary[]>([]);
+const groupViewport = ref<HTMLElement>();
+const partitionViewport = ref<HTMLElement>();
+const groups = shallowRef<KafkaConsumerGroupSummary[]>([]);
 const selectedGroupId = ref<string>();
 const searchKeyword = ref("");
 const loading = ref(false);
 const error = ref<string>();
+const deleteTarget = ref<string>();
+const deleteError = ref<string>();
+const deleting = ref(false);
 let loadSequence = 0;
 
 const sortedGroups = computed(() => {
@@ -49,14 +58,16 @@ watch(filteredGroups, (nextGroups) => {
   selectedGroupId.value = nextGroups[0].groupId;
 });
 
-function syncSelection(nextGroups: KafkaConsumerGroupSummary[]) {
-  const currentId = selectedGroupId.value;
-  if (currentId && nextGroups.some((group) => group.groupId === currentId)) return;
-  selectedGroupId.value = [...nextGroups].sort((left, right) => {
-    if (left.lagAvailable !== right.lagAvailable) return left.lagAvailable ? -1 : 1;
-    return (right.totalLag ?? 0) - (left.totalLag ?? 0) || left.groupId.localeCompare(right.groupId);
-  })[0]?.groupId;
+function partitionKey(row: KafkaConsumerGroupPartitionLag) {
+  return `${row.topic}:${row.partition}`;
 }
+
+watch(searchKeyword, () => {
+  if (groupViewport.value) groupViewport.value.scrollTop = 0;
+});
+watch(selectedGroupId, () => {
+  if (partitionViewport.value) partitionViewport.value.scrollTop = 0;
+});
 
 async function loadGroups() {
   const sequence = ++loadSequence;
@@ -66,11 +77,32 @@ async function loadGroups() {
     const snapshot = await mqGetKafkaConsumerGroupSnapshot(props.connectionId);
     if (sequence !== loadSequence) return;
     groups.value = snapshot.groups;
-    syncSelection(snapshot.groups);
+    if (!selectedGroup.value) selectedGroupId.value = sortedGroups.value[0]?.groupId;
   } catch (e: unknown) {
     if (sequence === loadSequence) error.value = formatError(e);
   } finally {
     if (sequence === loadSequence) loading.value = false;
+  }
+}
+
+async function deleteGroup() {
+  const groupId = deleteTarget.value;
+  if (!groupId || props.readOnly || deleting.value || !props.confirmWrite) return;
+  const connectionId = props.connectionId;
+  deleting.value = true;
+  deleteError.value = undefined;
+  try {
+    const approved = await props.confirmWrite(t("mqKafkaConsumerGroups.confirmDelete", { name: groupId }));
+    if (!approved || props.readOnly || props.connectionId !== connectionId || deleteTarget.value !== groupId) return;
+    // The Kafka adapter deletes by group ID and ignores the topic reference.
+    await mqDeleteSubscription(connectionId, { tenant: "", namespace: "", topic: "", persistent: true }, groupId, false);
+    if (props.connectionId !== connectionId || deleteTarget.value !== groupId) return;
+    deleteTarget.value = undefined;
+    await loadGroups();
+  } catch (error: unknown) {
+    if (props.connectionId === connectionId && deleteTarget.value === groupId) deleteError.value = formatError(error);
+  } finally {
+    deleting.value = false;
   }
 }
 
@@ -87,11 +119,17 @@ watch(
   () => {
     groups.value = [];
     selectedGroupId.value = undefined;
+    deleteTarget.value = undefined;
+    deleteError.value = undefined;
     searchKeyword.value = "";
     void loadGroups();
   },
   { immediate: true },
 );
+
+onBeforeUnmount(() => {
+  deleteTarget.value = undefined;
+});
 </script>
 
 <template>
@@ -114,8 +152,8 @@ watch(
     <div v-else-if="!filteredGroups.length" class="panel-placeholder">{{ t("mqKafkaConsumerGroups.noMatches") }}</div>
 
     <div v-else class="consumer-groups-content">
-      <div class="groups-table-wrap">
-        <table data-testid="kafka-consumer-groups-table">
+      <div ref="groupViewport" class="groups-table-wrap">
+        <table :aria-rowcount="filteredGroups.length + 1" data-testid="kafka-consumer-groups-table">
           <thead>
             <tr>
               <th>{{ t("mqKafkaConsumerGroups.groupId") }}</th>
@@ -125,8 +163,8 @@ watch(
               <th class="number-cell">{{ t("mqKafkaConsumerGroups.totalLag") }}</th>
             </tr>
           </thead>
-          <tbody>
-            <tr v-for="group in filteredGroups" :key="group.groupId" :class="{ selected: group.groupId === selectedGroupId }" :data-group-id="group.groupId" @click="selectedGroupId = group.groupId">
+          <KafkaTableBody :rows="filteredGroups" :viewport="groupViewport" key-field="groupId" :columns="5" :row-height="42" #default="{ row: group, rowIndex }">
+            <tr :aria-rowindex="rowIndex" :class="{ selected: group.groupId === selectedGroupId }" :data-group-id="group.groupId" @click="selectedGroupId = group.groupId">
               <td class="group-id-cell">
                 <span>{{ group.groupId }}</span>
                 <span v-if="group.error" class="partial-warning" :title="group.error" :aria-label="t('mqKafkaConsumerGroups.partialData')">!</span>
@@ -140,7 +178,7 @@ watch(
                 {{ group.lagAvailable ? formatNumber(group.totalLag) : "-" }}
               </td>
             </tr>
-          </tbody>
+          </KafkaTableBody>
         </table>
       </div>
 
@@ -150,23 +188,39 @@ watch(
             <h4>{{ selectedGroup.groupId }}</h4>
             <p>{{ t("mqKafkaConsumerGroups.partitionDetail") }}</p>
           </div>
-          <span v-if="selectedGroup.error" class="detail-warning" :title="selectedGroup.error">{{ t("mqKafkaConsumerGroups.partialData") }}</span>
+          <div class="flex shrink-0 items-center gap-2">
+            <span v-if="selectedGroup.error" class="detail-warning" :title="selectedGroup.error">{{ t("mqKafkaConsumerGroups.partialData") }}</span>
+            <button
+              v-if="confirmWrite"
+              type="button"
+              class="mq-btn-sm mq-btn-danger"
+              :disabled="readOnly || deleting"
+              @click="
+                deleteError = undefined;
+                deleteTarget = selectedGroup.groupId;
+              "
+            >
+              {{ t("mqKafkaConsumerGroups.deleteGroup") }}
+            </button>
+          </div>
         </div>
 
         <div v-if="!selectedGroup.partitions.length" class="detail-empty">{{ t("mqKafkaConsumerGroups.noCommittedOffsets") }}</div>
-        <div v-else class="partition-table-wrap">
-          <table>
+        <div v-else ref="partitionViewport" class="partition-table-wrap">
+          <table :aria-rowcount="selectedGroup.partitions.length + 1">
             <thead>
               <tr>
                 <th>{{ t("mqKafkaConsumerGroups.topic") }}</th>
                 <th class="number-cell">{{ t("mqKafkaConsumerGroups.partition") }}</th>
+                <th>{{ t("mqKafkaConsumerGroups.consumerHost") }}</th>
+                <th>{{ t("mqKafkaConsumerGroups.leaderHost") }}</th>
                 <th class="number-cell">{{ t("mqKafkaConsumerGroups.committedOffset") }}</th>
                 <th class="number-cell">{{ t("mqKafkaConsumerGroups.logEndOffset") }}</th>
                 <th class="number-cell">{{ t("mqKafkaConsumerGroups.lag") }}</th>
               </tr>
             </thead>
-            <tbody>
-              <tr v-for="partition in selectedGroup.partitions" :key="`${partition.topic}:${partition.partition}`">
+            <KafkaTableBody :rows="selectedGroup.partitions" :viewport="partitionViewport" :key-field="partitionKey" :columns="7" :row-height="40" #default="{ row: partition, rowIndex }">
+              <tr :aria-rowindex="rowIndex">
                 <td>
                   <button
                     type="button"
@@ -180,15 +234,30 @@ watch(
                   </button>
                 </td>
                 <td class="number-cell">{{ partition.partition }}</td>
+                <td class="host-cell" :title="partition.consumerHost || undefined">{{ partition.consumerHost || "-" }}</td>
+                <td class="host-cell" :title="partition.leaderHost || undefined">{{ partition.leaderHost || "-" }}</td>
                 <td class="number-cell">{{ formatNumber(partition.currentOffset) }}</td>
                 <td class="number-cell">{{ formatNumber(partition.endOffset) }}</td>
                 <td class="number-cell" :class="{ 'lag-positive': (partition.lag ?? 0) > 0 }">{{ formatNumber(partition.lag) }}</td>
               </tr>
-            </tbody>
+            </KafkaTableBody>
           </table>
         </div>
       </section>
     </div>
+    <DangerConfirmDialog
+      v-if="deleteTarget"
+      :open="true"
+      :title="t('mqKafkaConsumerGroups.deleteGroup')"
+      :message="t('mqKafkaConsumerGroups.confirmDelete', { name: deleteTarget ?? '' })"
+      :details-text="deleteError"
+      :confirm-label="t('mqKafkaConsumerGroups.deleteGroup')"
+      :loading="deleting"
+      :close-on-confirm="false"
+      initial-focus="cancel"
+      @update:open="(open) => !open && (deleteTarget = undefined)"
+      @confirm="deleteGroup"
+    />
   </div>
 </template>
 
@@ -277,7 +346,8 @@ th {
 }
 
 .group-id-cell > span:first-child,
-.topics-cell {
+.topics-cell,
+.host-cell {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -286,6 +356,7 @@ th {
 .state-badge {
   display: inline-block;
   padding: 2px 7px;
+  line-height: 15px;
   border-radius: var(--dbx-radius-fixed-4);
   background: var(--color-background-secondary);
   color: var(--color-text-secondary);
@@ -358,6 +429,11 @@ th {
 }
 
 .topic-link {
+  max-width: 100%;
+  overflow: hidden;
+  vertical-align: middle;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   padding: 0;
   border: 0;
   background: transparent;

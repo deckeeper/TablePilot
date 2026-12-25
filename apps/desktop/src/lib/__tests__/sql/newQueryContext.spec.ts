@@ -298,18 +298,20 @@ describe("buildSelectAllSql", () => {
     expect(buildSelectAllSql("jdbc", { schema: "APP", tableName: "USERS" }, '"', "phoenix")).toBe('SELECT * FROM "USERS"');
   });
 
-  it("scopes InfluxDB 1.x / 2.x prefill to a rolling InfluxQL window", () => {
-    // Without a time predicate the InfluxQL query would scan every shard
-    // for the measurement before LIMIT clips the tail; the 5-minute
-    // window matches the sidebar quick-open default so users can run
-    // the prefill safely.
-    expect(buildSelectAllSql("influxdb", { tableName: "cpu" })).toBe('SELECT * FROM "cpu" WHERE time > now() - 5m ORDER BY time DESC LIMIT 100');
+  it("prefills InfluxDB without a hidden time window", () => {
+    // A prefill that claims `SELECT *` must not silently filter out rows
+    // older than five minutes; users add their own `time` predicate when
+    // they want a narrower scan.
+    expect(buildSelectAllSql("influxdb", { tableName: "cpu" })).toBe('SELECT * FROM "cpu"');
+    expect(buildSelectAllSql("influxdb3", { tableName: "cpu" })).toBe('SELECT * FROM "cpu"');
   });
 
-  it("scopes InfluxDB 3.x prefill to a rolling DataFusion INTERVAL window", () => {
-    // v3 goes through DataFusion SQL and needs an ANSI INTERVAL literal
-    // rather than the InfluxQL Go-duration form used by v1 / v2.
-    expect(buildSelectAllSql("influxdb3", { tableName: "cpu" })).toBe(`SELECT * FROM "cpu" WHERE time > now() - INTERVAL '5 minutes' ORDER BY time DESC LIMIT 100`);
+  it("honors lower keywordCase for new-query SQL prefill (#12933)", () => {
+    expect(buildSelectAllSql("postgres", { schema: "public", tableName: "users" }, undefined, undefined, false, true, "lower")).toBe('select * from "users"');
+    expect(buildSelectAllSql("postgres", { schema: "public", tableName: "users" }, undefined, undefined, false, true, "upper")).toBe('SELECT * FROM "users"');
+    expect(buildSelectAllSql("postgres", { schema: "public", tableName: "users" }, undefined, undefined, false, true, "preserve")).toBe('SELECT * FROM "users"');
+    expect(buildSelectAllSql("influxdb", { tableName: "cpu" }, undefined, undefined, false, true, "lower")).toBe('select * from "cpu"');
+    expect(buildSelectAllSql("influxdb3", { tableName: "cpu" }, undefined, undefined, false, true, "lower")).toBe('select * from "cpu"');
   });
 
   it("bracket-quotes a SQL Server table", () => {
@@ -392,6 +394,35 @@ describe("resolveNewQueryInitialSql", () => {
     ).toBe("SELECT * FROM public.users");
   });
 
+  it("unquotes uppercase names in Kingbase Oracle compatibility mode when identifier quoting is off (#17260)", () => {
+    const input = {
+      activeTab: dataTab({ schema: "PUBLIC", tableMeta: { schema: "PUBLIC", tableName: "T_USER", columns: [], primaryKeys: [] } }),
+      prefillEnabled: true,
+      targetConnectionId: "conn-1",
+      targetDatabase: "app_db",
+      databaseType: "kingbase" as const,
+      includeDatabaseName: false,
+      quoteIdentifiers: false,
+    };
+    expect(resolveNewQueryInitialSql(input)).toBe('SELECT * FROM "T_USER"');
+    expect(resolveNewQueryInitialSql({ ...input, quoteFoldingDatabaseType: "oracle" })).toBe("SELECT * FROM T_USER");
+    // PostgreSQL mode folds to lowercase, so an uppercase name still needs quotes.
+    expect(resolveNewQueryInitialSql({ ...input, quoteFoldingDatabaseType: "postgres" })).toBe('SELECT * FROM "T_USER"');
+  });
+
+  it("honors lower keywordCase when resolving initial new-query SQL (#12933)", () => {
+    expect(
+      resolveNewQueryInitialSql({
+        activeTab: dataTab(),
+        prefillEnabled: true,
+        targetConnectionId: "conn-1",
+        targetDatabase: "app_db",
+        databaseType: "postgres",
+        keywordCase: "lower",
+      }),
+    ).toBe('select * from "users"');
+  });
+
   it("passes the Phoenix driver profile into the initial SQL builder", () => {
     expect(
       resolveNewQueryInitialSql({
@@ -465,5 +496,63 @@ describe("resolveNewQueryInitialSql", () => {
         databaseType: "neo4j",
       }),
     ).toBeUndefined();
+  });
+});
+
+describe("resolveNewQueryTarget schema qualification", () => {
+  const connections = [{ id: "sql-1", host: "localhost", database: "app", default_schema: "dbo", db_type: "sqlserver" as const }];
+
+  it("keeps an implicit tab schema for browsing but out of the SQL scope", () => {
+    const target = resolveNewQueryTarget({
+      activeTab: { connectionId: "sql-1", database: "app", schema: "core" },
+      connections,
+      preferredSource: "tab",
+    });
+    expect(target?.schema).toBe("core");
+    expect(target?.schemaQualifiesSql).toBeUndefined();
+  });
+
+  it("propagates a schema the user explicitly selected on the tab", () => {
+    const target = resolveNewQueryTarget({
+      activeTab: { connectionId: "sql-1", database: "app", schema: "core", schemaQualifiesSql: true },
+      connections,
+      preferredSource: "tab",
+    });
+    expect(target?.schema).toBe("core");
+    expect(target?.schemaQualifiesSql).toBe(true);
+  });
+
+  it("treats a sidebar schema node as an explicit selection", () => {
+    const target = resolveNewQueryTarget({
+      selectedTreeNode: { type: "schema", connectionId: "sql-1", database: "app", schema: "core", label: "core" },
+      connections,
+      preferredSource: "sidebar",
+    });
+    expect(target?.schema).toBe("core");
+    expect(target?.schemaQualifiesSql).toBe(true);
+  });
+
+  it("does not promote the connection default schema from a connection node", () => {
+    const target = resolveNewQueryTarget({
+      selectedTreeNode: { type: "database", connectionId: "sql-1", database: "app", label: "app" },
+      connections,
+      preferredSource: "sidebar",
+    });
+    expect(target?.schema).toBe("dbo");
+    expect(target?.schemaQualifiesSql).toBeUndefined();
+  });
+
+  it("treats an object schema from table metadata as explicit", () => {
+    const target = resolveNewQueryTarget({
+      activeTab: {
+        connectionId: "sql-1",
+        database: "app",
+        tableMeta: { schema: "sales", tableName: "orders", columns: [], primaryKeys: [] },
+      },
+      connections,
+      preferredSource: "tab",
+    });
+    expect(target?.schema).toBe("sales");
+    expect(target?.schemaQualifiesSql).toBe(true);
   });
 });

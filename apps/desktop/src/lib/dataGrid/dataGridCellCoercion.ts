@@ -1,10 +1,12 @@
 import type { GridCellValue } from "@/lib/dataGrid/dataGridSql";
 import type { DatabaseType, ColumnInfo } from "@/types/database";
-import { binaryCellBytesToHexValue, binaryCellUtf8Text, isBlobCellColumnType, isBlobTextPreviewDatabase } from "@/lib/dataGrid/binaryCellDownload";
-import { isNumericColumnType } from "@/lib/dataGrid/dataGridColumnType";
+import { binaryCellBytesToHexValue, binaryCellUtf8Text, decodeBinaryUuidText, isBinaryCellTextEditable } from "@/lib/dataGrid/binaryCellDownload";
+import { isNumericColumnType, isUuidColumnType, resolveDataGridTypeVisualKind } from "@/lib/dataGrid/dataGridColumnType";
 import { isBooleanColumnType } from "@/lib/dataGrid/dataGridBooleanColumn";
+import { isLosslessJsonNumber, parseJsonPreservingLargeNumbers, stringifyJsonPreservingLargeNumbers } from "@/lib/common/safeJsonFormat";
 
 export interface CoerceDataGridCellValueOptions {
+  binaryFileImport?: boolean;
   value: string;
   oldValue: GridCellValue | undefined;
   databaseType: DatabaseType | undefined;
@@ -24,8 +26,12 @@ let cachedRuntimeNumberFormat: NumericInputNumberFormat | undefined;
 
 export function coerceDataGridCellValue(options: CoerceDataGridCellValueOptions): GridCellValue {
   const { value, oldValue } = options;
+  // A file is already encoded as hex even when the previous BLOB displayed as UTF-8.
+  if (options.binaryFileImport) return value;
   if (value === "" && options.emptyStringAsNull) return null;
-  if (value === "" && oldValue === null && !options.preserveEmptyString) return null;
+  if (value === "" && oldValue === null && !keepsEmptyStringInColumn(options)) return null;
+  const uuidValue = coerceUuidTextValue(options);
+  if (uuidValue !== undefined) return uuidValue;
   const blobValue = coerceBlobTextValue(options);
   if (blobValue !== undefined) return blobValue;
   const postgresArrayValue = coercePostgresArrayValue(options);
@@ -36,6 +42,9 @@ export function coerceDataGridCellValue(options: CoerceDataGridCellValueOptions)
   // the precision checks below so exact values survive as text.
   const useSampledValueType = normalizeDataType(options.columnInfo?.data_type) === "";
   const numericInput = isNumericColumnType(options.columnInfo?.data_type) || (useSampledValueType && typeof oldValue === "number");
+  // A cleared numeric cell is SQL NULL; Number("") and Number(" ") would
+  // otherwise silently turn it into zero (#13755).
+  if (numericInput && value.trim() === "") return null;
   const numericText = normalizeGroupedNumberText(value, options.columnInfo, oldValue, options.numberFormat ?? runtimeNumberFormat());
   // Neo4j INTEGER is always signed 64-bit. Keep its input as text until the
   // Cypher builder validates it, including values outside JavaScript's range.
@@ -61,6 +70,16 @@ export function coerceDataGridCellValue(options: CoerceDataGridCellValueOptions)
   return normalizeSmartQuotedJsonInput(numericText);
 }
 
+// A literal empty string only exists in columns that store text. Every other
+// type — numeric, boolean, temporal, uuid, JSON, binary, arrays — has no ''
+// value of its own, so a blank cell in one of them has to stay NULL instead of
+// coercing to 0 / false / '' (issue #12727). Types the grid cannot classify
+// stay on the conservative NULL side as well.
+function keepsEmptyStringInColumn(options: CoerceDataGridCellValueOptions): boolean {
+  if (!options.preserveEmptyString) return false;
+  return resolveDataGridTypeVisualKind(options.columnInfo?.data_type, options.databaseType) === "string";
+}
+
 function isBooleanInputColumn(options: CoerceDataGridCellValueOptions): boolean {
   if (isBooleanColumnType(options.columnInfo?.data_type, options.databaseType)) return true;
   return options.databaseType === "mysql" && options.columnInfo?.data_type.trim().toLowerCase() === "tinyint(1)";
@@ -82,7 +101,9 @@ function parseBooleanInput(value: string, allowNumericAliases: boolean): boolean
 export function dataGridCellEditorText(options: { value: GridCellValue | undefined; databaseType: DatabaseType | undefined; columnInfo: Pick<ColumnInfo, "data_type"> | undefined }): string {
   const value = options.value ?? null;
   if (value === null) return "";
-  if (isBlobTextPreviewDatabase(options.databaseType) && isBlobCellColumnType(options.columnInfo?.data_type)) {
+  const uuidText = decodeBinaryUuidText(value, options.columnInfo?.data_type);
+  if (uuidText !== null) return uuidText;
+  if (isBinaryCellTextEditable(options.columnInfo?.data_type, options.databaseType)) {
     const text = binaryCellUtf8Text(value, options.columnInfo?.data_type, options.databaseType);
     if (text !== null) return text;
   }
@@ -92,8 +113,25 @@ export function dataGridCellEditorText(options: { value: GridCellValue | undefin
   return typeof value === "object" ? JSON.stringify(value) : String(value);
 }
 
+function coerceUuidTextValue(options: CoerceDataGridCellValueOptions): GridCellValue | undefined {
+  if (!isUuidColumnType(options.columnInfo?.data_type)) return undefined;
+  const originalUuid = decodeBinaryUuidText(options.oldValue, options.columnInfo?.data_type);
+  if (originalUuid !== null) {
+    if (options.value === originalUuid) return options.oldValue;
+    if (options.value.trim() === "") return null;
+    return options.value.trim();
+  }
+  if (typeof options.oldValue === "string") {
+    if (options.value === options.oldValue) return options.oldValue;
+    if (options.value.trim() === "") return null;
+    return options.value.trim();
+  }
+  if (options.value.trim() === "") return null;
+  return options.value.trim();
+}
+
 function coerceBlobTextValue(options: CoerceDataGridCellValueOptions): GridCellValue | undefined {
-  if (!isBlobTextPreviewDatabase(options.databaseType) || !isBlobCellColumnType(options.columnInfo?.data_type)) return undefined;
+  if (!isBinaryCellTextEditable(options.columnInfo?.data_type, options.databaseType)) return undefined;
   const originalText = binaryCellUtf8Text(options.oldValue, options.columnInfo?.data_type, options.databaseType);
   if (originalText === null) return undefined;
   if (options.value === originalText) return options.oldValue;
@@ -127,8 +165,15 @@ function coercePostgresArrayValue(options: CoerceDataGridCellValueOptions): unkn
 
   if (trimmed.startsWith("[")) {
     try {
-      const parsed = JSON.parse(normalizeSmartQuotes(trimmed));
-      return Array.isArray(parsed) ? parsed : undefined;
+      let parsed: unknown;
+      try {
+        parsed = parseJsonPreservingLargeNumbers(trimmed);
+      } catch {
+        parsed = parseJsonPreservingLargeNumbers(normalizeSmartQuotes(trimmed));
+      }
+      if (!Array.isArray(parsed)) return undefined;
+      const values = postgresJsonArrayElements(parsed);
+      return Array.isArray(options.oldValue) && deepEqual(values, options.oldValue) ? options.oldValue : values;
     } catch {
       return undefined;
     }
@@ -151,14 +196,35 @@ function coercePostgresArrayValue(options: CoerceDataGridCellValueOptions): unkn
   return undefined;
 }
 
+function postgresJsonArrayElements(values: unknown[]): unknown[] {
+  return values.map((value) => {
+    if (isLosslessJsonNumber(value)) return value.raw;
+    if (Array.isArray(value)) return postgresJsonArrayElements(value);
+    if (value !== null && typeof value === "object") {
+      const json = stringifyJsonPreservingLargeNumbers(value);
+      // JSON array elements can be serialized as PostgreSQL element text without rounding their numbers.
+      const ordinary = JSON.stringify(value);
+      return json === ordinary ? value : json;
+    }
+    return value;
+  });
+}
+
 function deepEqual(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
 function isPostgresArrayColumn(columnInfo: Pick<ColumnInfo, "data_type"> | undefined, oldValue: GridCellValue | undefined): boolean {
-  if (Array.isArray(oldValue)) return true;
-  const dataType = columnInfo?.data_type.trim().toLowerCase() ?? "";
-  return dataType === "array" || dataType.endsWith("[]") || dataType.startsWith("_");
+  return Array.isArray(oldValue) || isPostgresArrayType(columnInfo?.data_type);
+}
+
+function isPostgresArrayType(dataType: string | undefined): boolean {
+  const type = dataType?.trim().toLowerCase() ?? "";
+  return type === "array" || type.endsWith("[]") || type.startsWith("_");
+}
+
+export function isDecodedPostgresArray(value: unknown, databaseType: DatabaseType | undefined, dataType: string | undefined): value is unknown[] {
+  return databaseType === "postgres" && Array.isArray(value) && isPostgresArrayType(dataType);
 }
 
 function shouldPreserveNumericText(options: CoerceDataGridCellValueOptions, parsedNumber: number, text: string): boolean {

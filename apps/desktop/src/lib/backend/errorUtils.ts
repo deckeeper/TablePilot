@@ -37,6 +37,11 @@ export interface BackendError {
   errorPosition?: SqlErrorPosition;
 }
 
+export interface DataGridExtractorError {
+  code: string;
+  message: string;
+}
+
 export const MANUAL_TRANSACTION_SESSION_EXPIRED_CODE = "DBX-TXN-1001";
 
 const MAX_FALLBACK_CHARS = 64 * 1024;
@@ -193,7 +198,13 @@ export function normalizeBackendError(error: unknown): BackendError | null {
 export function isManualTransactionSessionExpired(error: unknown): boolean {
   if (normalizeBackendError(error)?.code === MANUAL_TRANSACTION_SESSION_EXPIRED_CODE) return true;
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
-  return message?.startsWith("Transaction session not found or expired;") === true || message === "Transaction was auto-rolled back due to 5 minutes of inactivity";
+  return (
+    message?.startsWith("Transaction session not found or expired;") === true ||
+    // Current backend idle-rollback message, plus the pre-0.6.70 wording that
+    // hardcoded the five-minute timeout.
+    message === "Transaction was auto-rolled back due to inactivity" ||
+    message === "Transaction was auto-rolled back due to 5 minutes of inactivity"
+  );
 }
 
 export function isUnsupportedManualTransactionMethod(error: unknown): boolean {
@@ -255,13 +266,16 @@ export const LEGACY_BACKEND_ERROR_CODE = "DBX-LEGACY-0001";
 
 export class BackendErrorException extends Error {
   readonly backendError: BackendError;
+  readonly extractorError?: DataGridExtractorError;
 
   constructor(error: unknown) {
+    const extractorError = normalizeDataGridExtractorError(error);
     const backendError = normalizeRawBackendError(error);
     const fallbackDetail = boundedFallbackText(error);
     const fallbackMessage = sanitizeBackendErrorMessage(fallbackDetail ?? GENERIC_TRANSPORT_FAILURE_MESSAGE);
     super(backendError?.detail ? sanitizeBackendErrorMessage(backendError.detail) : fallbackMessage);
     this.name = "BackendErrorException";
+    this.extractorError = extractorError;
     this.backendError = backendError ?? {
       version: 1,
       code: LEGACY_BACKEND_ERROR_CODE,
@@ -273,6 +287,14 @@ export class BackendErrorException extends Error {
       ...(fallbackDetail ? { detail: sanitizeBackendErrorMessage(fallbackDetail) } : {}),
     };
   }
+}
+
+function normalizeDataGridExtractorError(error: unknown): DataGridExtractorError | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const candidate = error as Record<string, unknown>;
+  if (typeof candidate.code !== "string" || typeof candidate.message !== "string") return undefined;
+  if (!/^(?:input|output)-too-large$/.test(candidate.code)) return undefined;
+  return { code: candidate.code, message: candidate.message };
 }
 
 function normalizeRawBackendError(error: unknown): BackendError | null {

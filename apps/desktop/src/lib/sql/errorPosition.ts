@@ -1,6 +1,6 @@
 import type { DatabaseType, QueryResult } from "@/types/database";
 import type { SqlParameterOptions } from "@/lib/sql/sqlParameters";
-import { sqlErrorDecorationRange, sqlErrorMessagePosition } from "@/lib/sql/sqlDiagnostics";
+import { scalarPositionToUtf16Offset, sqlErrorDecorationRange, sqlErrorMessagePosition } from "@/lib/sql/sqlDiagnostics";
 import { splitSqlStatementRanges } from "@/lib/sql/sqlStatementRanges";
 import { resultSourceRange } from "@/lib/tabs/tabPresentation";
 
@@ -132,7 +132,13 @@ export function sqlErrorHasMessagePosition(message: string): boolean {
  * jumping anywhere in that case would be wrong.
  */
 export function sqlErrorEditorOffset(options: SqlErrorOffsetOptions): EditorErrorPosition | undefined {
-  return resolveSqlErrorOffset(options);
+  const resolved = resolveSqlErrorOffset(options);
+  return resolved ? { offset: resolved.offset, line: resolved.line, column: resolved.column } : undefined;
+}
+
+export function sqlErrorEditorRange(options: SqlErrorOffsetOptions): { from: number; to: number } | undefined {
+  const resolved = resolveSqlErrorOffset(options);
+  return resolved ? { from: resolved.offset, to: resolved.to } : undefined;
 }
 
 /**
@@ -147,7 +153,7 @@ export function sqlErrorDisplayPosition(options: SqlErrorOffsetOptions): SqlErro
   return resolved ? { line: resolved.line, column: resolved.column } : undefined;
 }
 
-function resolveSqlErrorOffset(options: SqlErrorOffsetOptions): EditorErrorPosition | undefined {
+function resolveSqlErrorOffset(options: SqlErrorOffsetOptions): (EditorErrorPosition & { to: number }) | undefined {
   const position = options.result?.error?.errorPosition;
   const messageText = position ? "" : sqlErrorMessageText(options.result);
   if (!position && !sqlErrorHasMessagePosition(messageText)) {
@@ -173,24 +179,29 @@ function resolveSqlErrorOffset(options: SqlErrorOffsetOptions): EditorErrorPosit
   const positionBasis = executedStatement ?? range.sql;
 
   let basisOffset: number;
+  let basisEnd: number;
   if (position) {
     // Walk the line/column in the text the position is relative to (scalar
     // values, matching PostgreSQL's character-based cursor), then convert to UTF-16.
     basisOffset = scalarPositionToUtf16Offset(positionBasis, position.line, position.column);
+    basisEnd = Math.min(positionBasis.length, basisOffset + ((positionBasis.codePointAt(basisOffset) ?? 0) > 0xffff ? 2 : 1));
   } else {
     // Engines without a typed position report it inside the message text
     // (Oracle's Agent offset, `LINE n:` carets). Parse against the same basis the
     // typed position would use, and reuse the exact range the editor already
     // underlines in red so both surfaces agree.
-    const derived = sqlErrorDecorationRange(positionBasis, messageText);
+    const derived = sqlErrorDecorationRange(positionBasis, messageText, options.databaseType);
     if (!derived) {
       if (isSqlErrorPositionDebugEnabled()) logDiagnostics("unresolved:message-position", options, { hasMessagePosition: true });
       return undefined;
     }
     basisOffset = Math.min(derived.from, positionBasis.length);
+    basisEnd = derived.to;
   }
   const drifted = Boolean(executedStatement && executedStatement !== range.sql);
   const sourceOffset = drifted ? mapExecutedOffsetToSource(executedStatement!, range.sql, basisOffset) : basisOffset;
+  const sourceEnd = drifted ? mapExecutedOffsetToSource(executedStatement!, range.sql, basisEnd) : basisEnd;
+  const exactRange = sourceEnd > sourceOffset && range.sql.slice(sourceOffset, sourceEnd) === positionBasis.slice(basisOffset, basisEnd);
 
   // Clamp inside the resolved statement range so a residual mismatch can never
   // place the caret outside the statement it belongs to.
@@ -213,7 +224,8 @@ function resolveSqlErrorOffset(options: SqlErrorOffsetOptions): EditorErrorPosit
       display,
     });
   }
-  return { offset: editorOffset, line: display.line, column: display.column };
+  const width = (options.editorSql.codePointAt(editorOffset) ?? 0) > 0xffff ? 2 : 1;
+  return { offset: editorOffset, to: Math.min(range.to, exactRange ? range.from + sourceEnd : editorOffset + width), line: display.line, column: display.column };
 }
 
 /**
@@ -222,13 +234,12 @@ function resolveSqlErrorOffset(options: SqlErrorOffsetOptions): EditorErrorPosit
  * clamp to the last character.
  */
 export function utf16OffsetToScalarPosition(text: string, offset: number): { line: number; column: number } {
-  const characters = Array.from(text);
-  if (characters.length === 0) return { line: 1, column: 1 };
+  if (!text.length) return { line: 1, column: 1 };
   const target = Math.max(0, Math.min(Math.floor(offset), text.length - 1));
   let consumed = 0;
   let line = 1;
   let column = 1;
-  for (const character of characters) {
+  for (const character of text) {
     const width = character.length;
     if (consumed >= target) break;
     consumed += width;
@@ -242,40 +253,7 @@ export function utf16OffsetToScalarPosition(text: string, offset: number): { lin
   return { line, column };
 }
 
-/**
- * Convert a 1-based line/column counted in Unicode scalar values into a UTF-16
- * offset. Lines beyond the text are clamped to its end (the position is always
- * relative to `text`, so this only guards malformed/edge input).
- */
-export function scalarPositionToUtf16Offset(text: string, line: number, column: number): number {
-  const characters = Array.from(text);
-  if (characters.length === 0) return 0;
-  const targetLine = Math.max(1, line);
-  const targetColumn = Math.max(1, column);
-
-  let currentLine = 1;
-  let lineStart = 0;
-  let index = 0;
-  while (index < characters.length && currentLine < targetLine) {
-    if (characters[index] === "\n") {
-      currentLine += 1;
-      lineStart = index + 1;
-    }
-    index += 1;
-  }
-  if (currentLine < targetLine) return text.length;
-
-  let lineEnd = characters.length;
-  for (let cursor = lineStart; cursor < characters.length; cursor += 1) {
-    if (characters[cursor] === "\n") {
-      lineEnd = cursor;
-      break;
-    }
-  }
-
-  const target = Math.min(lineStart + (targetColumn - 1), lineEnd);
-  return characters.slice(0, target).join("").length;
-}
+export { scalarPositionToUtf16Offset };
 
 /**
  * Project a UTF-16 offset in the executed statement onto the original source

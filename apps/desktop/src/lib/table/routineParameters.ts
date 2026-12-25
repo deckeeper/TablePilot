@@ -1,4 +1,5 @@
 import * as api from "@/lib/backend/api";
+import { oraclePackageMemberEntries, type OraclePackageMemberEntry } from "@/lib/sql/oraclePackageMembers";
 import type { DatabaseType, QueryResult, RoutineParameterMetadata } from "@/types/database";
 import type { RoutineParameter, RoutineParameterMode } from "@/lib/table/routineExecutionSql";
 
@@ -10,6 +11,19 @@ export interface LoadRoutineParametersOptions {
   routineName: string;
 }
 
+async function queryRoutineParameters(target: Pick<LoadRoutineParametersOptions, "connectionId" | "database" | "schema" | "databaseType">, sql: string, maxRows: number): Promise<QueryResult> {
+  const execute = (query: string) => api.executeQuery(target.connectionId, target.database, query, target.schema, undefined, { maxRows, pageSize: maxRows });
+  try {
+    return await execute(sql);
+  } catch (error) {
+    // Older Oracle dictionaries do not expose ALL_ARGUMENTS.DEFAULTED.
+    // Keep the result shape, but never advertise an unconfirmed default.
+    const message = error instanceof Error ? error.message : String(error);
+    if (target.databaseType !== "oracle" || !/\bORA-00904:\s*(?:(?:"A"|A)\.)?(?:"DEFAULTED"|DEFAULTED)\s*:/i.test(message)) throw error;
+    return execute(sql.replace(/(?:a\.)?DEFAULTED AS "has_default"/, 'NULL AS "has_default"'));
+  }
+}
+
 export async function loadRoutineParameters(options: LoadRoutineParametersOptions): Promise<RoutineParameter[]> {
   if (options.databaseType === "xugu") {
     const source = await api.getObjectSource(options.connectionId, options.database, options.schema || options.database, options.routineName, "PROCEDURE");
@@ -17,16 +31,66 @@ export async function loadRoutineParameters(options: LoadRoutineParametersOption
   }
   const sql = routineParametersQuery(options);
   if (!sql) return [];
-  const result = await api.executeQuery(options.connectionId, options.database, sql, options.schema, undefined, {
-    maxRows: 200,
-    pageSize: 200,
-  });
+  const result = await queryRoutineParameters(options, sql, 200);
   return routineParametersFromResult(result, options.databaseType);
+}
+
+export type OraclePackageProcedureTarget = {
+  connectionId: string;
+  database: string;
+  schema: string;
+  packageName: string;
+  member: OraclePackageMemberEntry;
+};
+
+export async function loadOraclePackageProcedureParameters(target: OraclePackageProcedureTarget): Promise<{ parameters: RoutineParameter[] } | { unavailable: "notCallable" | "overloaded" }> {
+  const { connectionId, database, schema, packageName, member } = target;
+  const specification = await api.getObjectSource(connectionId, database, schema, packageName, "PACKAGE");
+  const isPublic = oraclePackageMemberEntries(specification.source).some(
+    (entry) =>
+      !entry.isFunction &&
+      entry.databaseName === member.databaseName &&
+      entry.databaseParameterNames.length === member.databaseParameterNames.length &&
+      entry.databaseParameterNames.every((name, index) => name === member.databaseParameterNames[index] && entry.parameterTypes[index] === member.parameterTypes[index]),
+  );
+  if (!isPublic) return { unavailable: "notCallable" };
+
+  // ALL_PROCEDURES includes no-argument members. Join each signature separately
+  // so parameter rows from overloads, standalone procedures and functions cannot mix.
+  const sql = `
+SELECT
+  a.ARGUMENT_NAME AS "name",
+  a.DATA_TYPE AS "data_type",
+  a.IN_OUT AS "mode",
+  a.POSITION AS "ordinal",
+  a.DEFAULTED AS "has_default",
+  COUNT(DISTINCT p.SUBPROGRAM_ID) OVER () AS "signature_count"
+FROM ALL_PROCEDURES p
+LEFT JOIN ALL_ARGUMENTS a ON a.OWNER = p.OWNER
+  AND a.OBJECT_ID = p.OBJECT_ID
+  AND a.SUBPROGRAM_ID = p.SUBPROGRAM_ID
+  AND a.DATA_LEVEL = 0
+WHERE p.OWNER = ${quoteSqlLiteral(schema)}
+  AND p.OBJECT_NAME = ${quoteSqlLiteral(packageName)}
+  AND p.OBJECT_TYPE = 'PACKAGE'
+  AND p.PROCEDURE_NAME = ${quoteSqlLiteral(member.databaseName)}
+ORDER BY p.SUBPROGRAM_ID, a.SEQUENCE`.trim();
+  // One extra row distinguishes a complete signature from a truncated result.
+  const maxRows = Math.max(member.databaseParameterNames.length + 1, 2);
+  const result = await queryRoutineParameters({ connectionId, database, schema, databaseType: "oracle" }, sql, maxRows);
+  const signatureCount = Number(result.rows[0]?.[5]);
+  if (signatureCount > 1) return { unavailable: "overloaded" };
+  if (signatureCount !== 1) return { unavailable: "notCallable" };
+  if (result.rows.some((row) => Number(row[3]) === 0 && row[1])) return { unavailable: "notCallable" };
+  const rows = result.rows.filter((row) => Number(row[3]) > 0);
+  if (rows.length !== member.databaseParameterNames.length || !rows.every((row, index) => row[0] === member.databaseParameterNames[index])) return { unavailable: "notCallable" };
+  return { parameters: routineParametersFromResult({ ...result, rows }, "oracle") };
 }
 
 export function supportsRoutineParameterMetadata(databaseType?: DatabaseType): boolean {
   return (
     databaseType === "postgres" ||
+    databaseType === "gaussdb" ||
     databaseType === "mysql" ||
     databaseType === "doris" ||
     databaseType === "starrocks" ||
@@ -41,10 +105,10 @@ export function supportsRoutineParameterMetadata(databaseType?: DatabaseType): b
 
 export function routineParametersQuery(options: Pick<LoadRoutineParametersOptions, "database" | "databaseType" | "schema" | "routineName">): string | null {
   if (!supportsRoutineParameterMetadata(options.databaseType)) return null;
-  const effectiveSchema = options.schema || (options.databaseType === "postgres" ? "public" : "") || (options.databaseType === "mysql" || options.databaseType === "doris" || options.databaseType === "starrocks" ? options.database : "");
+  const effectiveSchema = options.schema || (options.databaseType === "postgres" || options.databaseType === "gaussdb" ? "public" : "") || (options.databaseType === "mysql" || options.databaseType === "doris" || options.databaseType === "starrocks" ? options.database : "");
   const schema = quoteSqlLiteral(effectiveSchema);
   const name = quoteSqlLiteral(options.routineName);
-  if (options.databaseType === "postgres") {
+  if (options.databaseType === "postgres" || options.databaseType === "gaussdb") {
     return `
 SELECT
   NULLIF(arg.name, '') AS name,

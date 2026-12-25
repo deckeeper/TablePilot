@@ -16,10 +16,18 @@ export interface UiTuning {
    * tracking), 5 ≈ 12fps stepping, 10 ≈ 6fps. Clamped to 1..10.
    */
   panelResizeTrackEveryFrames: number;
+  /**
+   * On macOS desktop keep non-empty SQL editor selections in CodeMirror
+   * so WebKit text services only see a caret, including after mouseup.
+   * The historical key also controls short selections. Set to false to
+   * retain only gesture, menu and focused long-selection protection.
+   */
+  nativeSelectionParkLongSelections: boolean;
 }
 
 export const DEFAULT_UI_TUNING: UiTuning = {
   panelResizeTrackEveryFrames: 5,
+  nativeSelectionParkLongSelections: true,
 };
 
 const MAX_TRACK_EVERY_FRAMES = 10;
@@ -31,6 +39,10 @@ function sanitizeFrames(value: unknown): number {
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return DEFAULT_UI_TUNING.panelResizeTrackEveryFrames;
   return Math.min(MAX_TRACK_EVERY_FRAMES, Math.max(1, Math.round(parsed)));
+}
+
+function sanitizeParkLongSelections(value: unknown): boolean {
+  return typeof value === "boolean" ? value : DEFAULT_UI_TUNING.nativeSelectionParkLongSelections;
 }
 
 let loading: Promise<void> | null = null;
@@ -47,6 +59,7 @@ export function loadUiTuning(): Promise<void> {
       const parsed = JSON.parse(await readTextFile(file)) as Partial<UiTuning>;
       state.value = {
         panelResizeTrackEveryFrames: sanitizeFrames(parsed.panelResizeTrackEveryFrames),
+        nativeSelectionParkLongSelections: sanitizeParkLongSelections(parsed.nativeSelectionParkLongSelections),
       };
       console.info("[ui-tuning] loaded", file, state.value);
     } catch (error) {

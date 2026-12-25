@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isNumericColumnType, resolveResultColumnType } from "@/lib/dataGrid/dataGridColumnType";
+import { formatMetadataColumnTypeLabel, isNumericColumnType, resolveHeaderColumnType, resolveResultColumnType, shortHeaderTypeName } from "@/lib/dataGrid/dataGridColumnType";
 
 describe("resolveResultColumnType", () => {
   function tableTypes(entries: Record<string, string>): Map<string, string> {
@@ -113,5 +113,77 @@ describe("resolveResultColumnType", () => {
       tableColumnTypesByName: tableTypes({ label: "varchar(50)" }),
     });
     expect(isNumericColumnType(castToInteger)).toBe(true);
+  });
+
+  it("resolves DuckDB computed decimal columns as numeric even when table metadata only has base columns (#12364)", () => {
+    // Query: select (数值列+1.10) as 金额 from tab;
+    // Table tab only has column "数值列", not "金额"
+    const type = resolveResultColumnType({
+      resultColumnType: "DECIMAL(18, 2)",
+      resultColumnName: "金额",
+      sourceColumnName: undefined,
+      tableColumnTypesByName: tableTypes({ 数值列: "integer" }),
+    });
+    expect(type).toBe("DECIMAL(18, 2)");
+    expect(isNumericColumnType(type)).toBe(true);
+  });
+});
+
+describe("resolveHeaderColumnType", () => {
+  it("prefers single-table metadata, then display enrichment, then ResultSet types", () => {
+    expect(
+      resolveHeaderColumnType({
+        tableColumnType: "varchar(32)",
+        displayColumnType: "varchar(64)",
+        resultColumnTypes: ["varchar"],
+        actualColIdx: 0,
+      }),
+    ).toBe("varchar(32)");
+
+    expect(
+      resolveHeaderColumnType({
+        tableColumnType: undefined,
+        displayColumnType: "character varying(50)",
+        resultColumnTypes: ["varchar"],
+        actualColIdx: 0,
+      }),
+    ).toBe("character varying(50)");
+
+    expect(
+      resolveHeaderColumnType({
+        tableColumnType: undefined,
+        displayColumnType: undefined,
+        resultColumnTypes: ["varchar"],
+        actualColIdx: 0,
+      }),
+    ).toBe("varchar");
+  });
+});
+
+describe("shortHeaderTypeName", () => {
+  it("shortens verbose PostgreSQL type names while keeping length suffixes", () => {
+    expect(shortHeaderTypeName("character varying(50)")).toBe("varchar(50)");
+    expect(shortHeaderTypeName("character varying")).toBe("varchar");
+    expect(shortHeaderTypeName("timestamp without time zone")).toBe("timestamp");
+    expect(formatMetadataColumnTypeLabel({ dataType: "varchar", characterMaximumLength: 50 })).toBe("varchar(50)");
+  });
+
+  it("distinguishes floating-point Informix DECIMAL from fixed-point DECIMAL with scale zero", () => {
+    const metadata = { dataType: "DECIMAL", numericPrecision: 16, databaseType: "informix" };
+    expect(formatMetadataColumnTypeLabel({ ...metadata, numericScale: null })).toBe("DECIMAL(16)");
+    expect(formatMetadataColumnTypeLabel({ ...metadata, numericScale: 0 })).toBe("DECIMAL(16,0)");
+    expect(formatMetadataColumnTypeLabel({ ...metadata, numericScale: 2 })).toBe("DECIMAL(16,2)");
+  });
+
+  it("uses udt spellings for PostgreSQL metadata type labels", () => {
+    expect(formatMetadataColumnTypeLabel({ dataType: "character varying(50)", databaseType: "postgres" })).toBe("varchar(50)");
+    expect(formatMetadataColumnTypeLabel({ dataType: "bigint", databaseType: "postgres" })).toBe("int8");
+    expect(formatMetadataColumnTypeLabel({ dataType: "varchar", characterMaximumLength: 50, databaseType: "postgres" })).toBe("varchar(50)");
+    expect(formatMetadataColumnTypeLabel({ dataType: "LVARCHAR", characterMaximumLength: 2048, databaseType: "informix" })).toBe("LVARCHAR(2048)");
+    for (const databaseType of ["informix", "gbase8s"]) {
+      expect(formatMetadataColumnTypeLabel({ dataType: "MONEY", numericPrecision: 16, numericScale: 2, databaseType })).toBe("MONEY(16,2)");
+    }
+    expect(formatMetadataColumnTypeLabel({ dataType: "money", numericPrecision: 19, numericScale: 4, databaseType: "sqlserver" })).toBe("money");
+    expect(formatMetadataColumnTypeLabel({ dataType: "character varying(50)", databaseType: "mysql" })).toBe("character varying(50)");
   });
 });

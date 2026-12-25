@@ -4,6 +4,7 @@ use crate::types::{
     ColumnInfo, ConstraintInfo, DatabaseInfo, ForeignKeyInfo, IndexInfo, LinkedServerInfo, ObjectStatistics,
     QueryMessage, QueryResult, SpatialColumnBuilder, TableInfo, TriggerInfo,
 };
+use dbx_sql_data::sql_dialect::sqlserver_select_top_clause;
 use futures::{FutureExt, TryStreamExt};
 use sqlparser::ast::{Expr, Ident, ObjectNamePart, OrderByKind, SelectItem, SetExpr, Statement, TableFactor, Value};
 use sqlparser::dialect::MsSqlDialect;
@@ -41,11 +42,30 @@ pub struct SqlServerClient {
     inner: SqlServerTdsClient,
     query_transport: SqlServerQueryTransport,
     server_major_version: Option<u32>,
+    /// Set when a result stream was abandoned mid-flight because the caller's
+    /// row limit was reached. The connection still has unread TDS tokens on
+    /// the wire, so it must be discarded instead of returned to the pool.
+    abandoned_after_row_limit: bool,
 }
 
 impl SqlServerClient {
     fn new(inner: SqlServerTdsClient) -> Self {
-        Self { inner, query_transport: SqlServerQueryTransport::Unknown, server_major_version: None }
+        Self {
+            inner,
+            query_transport: SqlServerQueryTransport::Unknown,
+            server_major_version: None,
+            abandoned_after_row_limit: false,
+        }
+    }
+
+    fn mark_abandoned_after_row_limit(&mut self) {
+        self.abandoned_after_row_limit = true;
+    }
+
+    /// Returns whether the last result stream was abandoned after the row limit
+    /// and resets the flag. Callers must discard (never reuse) such a client.
+    pub fn take_abandoned_after_row_limit(&mut self) -> bool {
+        std::mem::take(&mut self.abandoned_after_row_limit)
     }
 
     async fn ensure_query_transport(&mut self) -> SqlServerQueryTransport {
@@ -155,6 +175,7 @@ pub const SQLSERVER_DRIVER_PANIC_ERROR_PREFIX: &str = "SQL Server driver panic:"
 pub const SQLSERVER_LEGACY_DRIVER_PROFILE: &str = "sqlserver-legacy";
 pub const SQLSERVER_LEGACY_DRIVER_LABEL: &str = "SQL Server legacy compatibility component";
 const SQLSERVER_DEFAULT_PORT: u16 = 1433;
+pub const SQLSERVER_MAX_ROUTING_REDIRECTS: usize = 2;
 const SQLSERVER_UNSAFE_PROBE_BLOCK_ERROR_PREFIX: &str = "SQL Server unsafe result type:";
 const SQLSERVER_RESULT_TYPE_PROBE_SQL: &str = "\
     DECLARE @dbx_use_describe_dmv bit = CASE \
@@ -175,7 +196,7 @@ const SQLSERVER_RESULT_TYPE_PROBE_SQL: &str = "\
         DECLARE @dbx_probe_object nvarchar(258) = N'tempdb..' + QUOTENAME(@dbx_probe_table); \
         DECLARE @dbx_probe_sql nvarchar(max); \
         BEGIN TRY \
-            SET @dbx_probe_sql = CAST(@P4 AS nvarchar(max)) + N'SELECT TOP (0) * INTO ' + QUOTENAME(@dbx_probe_table) + \
+            SET @dbx_probe_sql = CAST(@P4 AS nvarchar(max)) + N'SELECT TOP 0 * INTO ' + QUOTENAME(@dbx_probe_table) + \
                 N' FROM ' + @P3; \
             EXEC sys.sp_executesql @dbx_probe_sql; \
             SELECT c.name, TYPE_NAME(c.system_type_id) AS system_type_name, \
@@ -302,21 +323,102 @@ struct SqlServerEndpoint<'a> {
 }
 
 fn sqlserver_endpoint(host: &str) -> SqlServerEndpoint<'_> {
-    if let Some((server, instance)) = host.split_once('\\') {
+    let trimmed = host.trim();
+    let without_tcp = if trimmed.to_ascii_lowercase().starts_with("tcp:") { trimmed[4..].trim() } else { trimmed };
+    if let Some((server, instance)) = without_tcp.split_once('\\') {
         if !server.trim().is_empty() && !instance.trim().is_empty() {
             return SqlServerEndpoint { host: server.trim(), instance_name: Some(instance.trim()) };
         }
     }
 
-    SqlServerEndpoint { host: host.trim(), instance_name: None }
+    SqlServerEndpoint { host: without_tcp, instance_name: None }
 }
 
 fn sqlserver_uses_named_instance_resolution(endpoint: &SqlServerEndpoint<'_>, port: u16, port_explicit: bool) -> bool {
     endpoint.instance_name.is_some() && (port == 0 || (port == SQLSERVER_DEFAULT_PORT && !port_explicit))
 }
 
+fn sqlserver_host_with_url_instance<'a>(
+    host: &'a str,
+    port: u16,
+    port_explicit: bool,
+    url_params: Option<&str>,
+) -> Result<Cow<'a, str>, String> {
+    use dbx_types::models::connection::{normalize_sqlserver_host_port, sqlserver_url_instance_name};
+
+    if port_explicit || !matches!(port, 0 | SQLSERVER_DEFAULT_PORT) || host.contains('\\') || url_params.is_none() {
+        return Ok(Cow::Borrowed(host));
+    }
+    let (normalized_host, embedded_port) = normalize_sqlserver_host_port(host);
+    if normalized_host.is_empty() || embedded_port.is_some() {
+        return Ok(Cow::Borrowed(host));
+    }
+
+    Ok(match sqlserver_url_instance_name(url_params)? {
+        Some(instance) => Cow::Owned(format!(r"{normalized_host}\{instance}")),
+        None => Cow::Borrowed(host),
+    })
+}
+
 fn query_result_row_limit(max_rows: Option<usize>) -> usize {
     max_rows.unwrap_or(MAX_ROWS).max(1)
+}
+
+/// Session options every DBX SQL Server connection sends before any statement.
+///
+/// SQL Server inherits these from the database, and most databases (including
+/// the defaults on 2008/2008 R2) leave `ARITHABORT` off. Catalog queries that
+/// touch filtered indexes, computed columns, or indexed views then fail with
+/// error 1934. These are the values SSMS and the JDBC driver set, so sending
+/// them makes DBX behave like the tools the server was configured for.
+pub const SQLSERVER_SESSION_OPTIONS: &str = "SET ANSI_NULLS ON;\n\
+     SET ANSI_PADDING ON;\n\
+     SET ANSI_WARNINGS ON;\n\
+     SET ARITHABORT ON;\n\
+     SET CONCAT_NULL_YIELDS_NULL ON;\n\
+     SET QUOTED_IDENTIFIER ON;\n\
+     SET NUMERIC_ROUNDABORT OFF;";
+
+/// The session options plus the user's connection init script, in that order.
+///
+/// The user script runs last so an explicit override (for example
+/// `SET ARITHABORT OFF`) still wins.
+pub fn sqlserver_session_init_script(user_script: Option<&str>) -> String {
+    match user_script.map(str::trim).filter(|script| !script.is_empty()) {
+        Some(user) => format!("{SQLSERVER_SESSION_OPTIONS}\n{user}"),
+        None => SQLSERVER_SESSION_OPTIONS.to_string(),
+    }
+}
+
+/// Splits a connection init script into the batches DBX executes on a new session.
+///
+/// SQL Server executes `GO`-separated chunks as independent batches; a module body
+/// (`CREATE PROCEDURE ...`) must stay in one batch, so this uses the same batch splitter
+/// as the editor instead of splitting on semicolons.
+fn sqlserver_init_script_batches(script: &str) -> Vec<String> {
+    dbx_sql_core::sql::split_sql_batches(script)
+}
+
+/// Runs the connection init script on the just-opened physical session.
+///
+/// Every batch must succeed: a partially initialized session would silently keep the
+/// server defaults (for example `ARITHABORT OFF`), which is exactly the mismatch the init
+/// script exists to remove, so the connection fails with the failing batch number.
+async fn run_init_script(client: &mut SqlServerClient, script: &str) -> Result<(), String> {
+    for (index, batch) in sqlserver_init_script_batches(script).iter().enumerate() {
+        if batch.trim().is_empty() {
+            continue;
+        }
+        let stream = client
+            .simple_query(batch.as_str())
+            .await
+            .map_err(|error| format!("Connection init script batch {} failed: {error}", index + 1))?;
+        stream
+            .into_results()
+            .await
+            .map_err(|error| format!("Connection init script batch {} failed: {error}", index + 1))?;
+    }
+    Ok(())
 }
 
 pub async fn connect(
@@ -333,9 +435,73 @@ pub async fn connect(
 
 /// Connect with an explicit port flag and optional JDBC-style URL params.
 ///
-/// When `encrypt=false` / `sqlserverEncryption=disabled` is present, skip the
-/// `EncryptionLevel::Required` attempt so non-TLS servers are not blocked for a
-/// full connect timeout before the Off/NotSupported fallbacks run.
+/// When `encrypt=false` / `sqlserverEncryption=disabled` is present for SQL Server
+/// username/password authentication, skip the `EncryptionLevel::Required` attempt so
+/// non-TLS servers are not blocked for a full connect timeout before the Off/NotSupported
+/// fallbacks run.
+/// `sqlserverAuth=windows` always requires TLS (`EncryptionLevel::Required`) and server
+/// certificate verification by default (unless `trustServerCertificate=true` is explicitly
+/// set to accept a self-signed certificate over TLS), and never falls back to `Off` or
+/// `NotSupported`.
+async fn connect_with_port_explicit_raw(
+    host: &str,
+    port: u16,
+    port_explicit: bool,
+    user: &str,
+    pass: &str,
+    database: Option<&str>,
+    url_params: Option<&str>,
+    timeout: Duration,
+) -> Result<SqlServerClient, String> {
+    let auth_mode = sqlserver_authentication_mode(url_params)?;
+    let tls_policy = sqlserver_tls_policy(auth_mode, url_params)?;
+    let authentication = auth_mode.auth_method(user, pass, timeout).await?;
+    let host = sqlserver_host_with_url_instance(host, port, port_explicit, url_params)?;
+    let host = host.as_ref();
+    match tls_policy {
+        SqlServerTlsPolicy::RequiredVerified(verification) => {
+            // Verified TLS connections (including Windows authentication by default) must never
+            // fall back to an unverified or unencrypted transport.
+            let encryption = tiberius::EncryptionLevel::Required;
+            return try_connect(
+                host,
+                port,
+                port_explicit,
+                &authentication,
+                database,
+                encryption,
+                Some(&verification),
+                timeout,
+            )
+            .await;
+        }
+        SqlServerTlsPolicy::RequiredTrustServerCertificate => {
+            // Explicit self-signed certificate opt-in for Windows authentication still requires
+            // TLS and must never fall back to Off or NotSupported.
+            let encryption = tiberius::EncryptionLevel::Required;
+            return try_connect(host, port, port_explicit, &authentication, database, encryption, None, timeout).await;
+        }
+        SqlServerTlsPolicy::LegacyCompatible => {}
+    }
+    if sqlserver_native_encryption_disabled(url_params) {
+        let skipped = "encryption was disabled by encrypt=false / sqlserverEncryption=disabled".to_string();
+        return try_connect_legacy_sqlserver_encryption(host, port, port_explicit, &authentication, database, timeout)
+            .await
+            .map_err(|fallback_errors| sqlserver_connect_failure_message(&skipped, &fallback_errors));
+    }
+
+    let encryption = tiberius::EncryptionLevel::Required;
+    match try_connect(host, port, port_explicit, &authentication, database, encryption, None, timeout).await {
+        Ok(client) => Ok(client),
+        Err(encrypted_error) => {
+            try_connect_legacy_sqlserver_encryption(host, port, port_explicit, &authentication, database, timeout)
+                .await
+                .map_err(|fallback_errors| sqlserver_connect_failure_message(&encrypted_error, &fallback_errors))
+        }
+    }
+}
+
+/// Connect and apply [`SQLSERVER_SESSION_OPTIONS`] to the new session.
 pub async fn connect_with_port_explicit(
     host: &str,
     port: u16,
@@ -346,23 +512,37 @@ pub async fn connect_with_port_explicit(
     url_params: Option<&str>,
     timeout: Duration,
 ) -> Result<SqlServerClient, String> {
-    if sqlserver_native_encryption_disabled(url_params) {
-        let skipped = "encryption was disabled by encrypt=false / sqlserverEncryption=disabled".to_string();
-        return try_connect_legacy_sqlserver_encryption(host, port, port_explicit, user, pass, database, timeout)
-            .await
-            .map_err(|fallback_errors| sqlserver_connect_failure_message(&skipped, &fallback_errors));
-    }
+    let mut client =
+        connect_with_port_explicit_raw(host, port, port_explicit, user, pass, database, url_params, timeout).await?;
+    run_init_script(&mut client, SQLSERVER_SESSION_OPTIONS).await.map_err(|error| {
+        format!("Failed to apply the SQL Server session options required by catalog queries: {error}")
+    })?;
+    Ok(client)
+}
 
-    match try_connect(host, port, port_explicit, user, pass, database, tiberius::EncryptionLevel::Required, timeout)
-        .await
-    {
-        Ok(client) => Ok(client),
-        Err(encrypted_error) => {
-            try_connect_legacy_sqlserver_encryption(host, port, port_explicit, user, pass, database, timeout)
-                .await
-                .map_err(|fallback_errors| sqlserver_connect_failure_message(&encrypted_error, &fallback_errors))
-        }
+/// Connect and run the connection-level init script on the new session.
+///
+/// SQL Server inherits SET options from the database unless the client sends them
+/// explicitly, so a client script is the only way to make every DBX session match the
+/// options another tool (SSMS sets `ARITHABORT ON`) uses. The script runs once per
+/// physical connection; pooled sessions each get their own copy of the settings.
+pub async fn connect_with_port_explicit_and_init_script(
+    host: &str,
+    port: u16,
+    port_explicit: bool,
+    user: &str,
+    pass: &str,
+    database: Option<&str>,
+    url_params: Option<&str>,
+    init_script: Option<&str>,
+    timeout: Duration,
+) -> Result<SqlServerClient, String> {
+    let mut client =
+        connect_with_port_explicit(host, port, port_explicit, user, pass, database, url_params, timeout).await?;
+    if let Some(script) = init_script.map(str::trim).filter(|script| !script.is_empty()) {
+        run_init_script(&mut client, script).await?;
     }
+    Ok(client)
 }
 
 const SQLSERVER_LEGACY_TLS_HINT: &str = "This may be caused by an old SQL Server TLS/encryption configuration. \
@@ -437,6 +617,14 @@ fn sqlserver_connect_failure_message(encrypted_error: &str, fallback_errors: &[(
             "{encrypted_error}\n\n{SQLSERVER_LEGACY_TLS_HINT}\n\nAutomatic native legacy fallback also failed: {legacy_summary}"
         );
     }
+    if !encrypted_error.is_empty() && !encrypted_error.starts_with("encryption was disabled") {
+        if legacy_summary.is_empty() {
+            return encrypted_error.to_string();
+        }
+        return format!(
+            "{encrypted_error}\n\nThe SQL Server legacy compatibility fallbacks also failed:\n{legacy_summary}"
+        );
+    }
     legacy_summary
 }
 
@@ -444,14 +632,13 @@ async fn try_connect_legacy_sqlserver_encryption(
     host: &str,
     port: u16,
     port_explicit: bool,
-    user: &str,
-    pass: &str,
+    authentication: &AuthMethod,
     database: Option<&str>,
     timeout: Duration,
 ) -> Result<SqlServerClient, Vec<(&'static str, String)>> {
     let mut errors = Vec::new();
     for (label, encryption) in SQLSERVER_LEGACY_ENCRYPTION_FALLBACKS {
-        match try_connect(host, port, port_explicit, user, pass, database, encryption, timeout).await {
+        match try_connect(host, port, port_explicit, authentication, database, encryption, None, timeout).await {
             Ok(client) => return Ok(client),
             Err(error) => errors.push((label, error)),
         }
@@ -460,15 +647,153 @@ async fn try_connect_legacy_sqlserver_encryption(
     Err(errors)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SqlServerAuthenticationMode {
+    SqlServer,
+    Windows,
+    /// Microsoft Entra ID, chosen by the JDBC-style `authentication` parameter.
+    Entra(crate::entra::EntraAuth),
+}
+
+const SQLSERVER_WINDOWS_AUTH_PLATFORM_ERROR: &str =
+    "SQL Server Windows authentication requires DBX to run on Windows and uses the current Windows account.";
+
+impl SqlServerAuthenticationMode {
+    /// Resolved after the TLS policy, so an invalid configuration never opens a browser sign-in.
+    async fn auth_method(self, user: &str, pass: &str, timeout: Duration) -> Result<AuthMethod, String> {
+        match self {
+            Self::Entra(crate::entra::EntraAuth::Default) => {
+                Ok(AuthMethod::aad_token(crate::entra::entra_default_token(timeout).await?))
+            }
+            Self::Entra(crate::entra::EntraAuth::Interactive) => {
+                // `user` is only the login hint for the browser sign-in.
+                Ok(AuthMethod::aad_token(crate::entra_interactive::entra_interactive_token(user, timeout).await?))
+            }
+            Self::SqlServer => Ok(AuthMethod::sql_server(user, pass)),
+            Self::Windows => {
+                #[cfg(windows)]
+                {
+                    Ok(AuthMethod::Integrated)
+                }
+                #[cfg(not(windows))]
+                {
+                    Err(SQLSERVER_WINDOWS_AUTH_PLATFORM_ERROR.to_string())
+                }
+            }
+        }
+    }
+}
+
+/// Split query-style and JDBC-style parameters without treating separators inside
+/// braced JDBC values (including escaped `}}`) as separate options.
+fn sqlserver_authentication_param_parts(params: &str) -> Result<Vec<&str>, String> {
+    let source = params.trim();
+    let source = source.strip_prefix('?').unwrap_or(source);
+    let bytes = source.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    let mut in_braces = false;
+    while index < bytes.len() {
+        if in_braces {
+            if bytes[index] == b'}' && bytes.get(index + 1) == Some(&b'}') {
+                index += 1;
+            } else if bytes[index] == b'}' {
+                in_braces = false;
+            }
+        } else if bytes[index] == b'{' {
+            in_braces = true;
+        } else if matches!(bytes[index], b'&' | b';') {
+            parts.push(&source[start..index]);
+            start = index + 1;
+        }
+        index += 1;
+    }
+    if in_braces {
+        return Err("Unterminated braced value in SQL Server URL parameters.".to_string());
+    }
+    parts.push(&source[start..]);
+    Ok(parts)
+}
+
+fn sqlserver_authentication_mode(url_params: Option<&str>) -> Result<SqlServerAuthenticationMode, String> {
+    let mut mode = None;
+    for part in sqlserver_authentication_param_parts(url_params.unwrap_or_default())? {
+        let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        if !key.trim().eq_ignore_ascii_case("sqlserverAuth") {
+            continue;
+        }
+        let value = value.trim();
+        let value = value.strip_prefix('{').and_then(|value| value.strip_suffix('}')).unwrap_or(value).trim();
+        let next = if value.eq_ignore_ascii_case("sql") {
+            SqlServerAuthenticationMode::SqlServer
+        } else if value.eq_ignore_ascii_case("windows") {
+            SqlServerAuthenticationMode::Windows
+        } else {
+            return Err("Unsupported SQL Server authentication mode. Use sqlserverAuth=sql or sqlserverAuth=windows."
+                .to_string());
+        };
+        if mode.is_some_and(|mode| mode != next) {
+            return Err("Conflicting sqlserverAuth parameters; specify a single authentication mode.".to_string());
+        }
+        mode = Some(next);
+    }
+    match (mode, crate::entra::entra_auth(url_params)?) {
+        (Some(_), Some(_)) => Err(
+            "Conflicting SQL Server authentication: sqlserverAuth cannot be combined with authentication=ActiveDirectoryInteractive or ActiveDirectoryDefault."
+                .to_string(),
+        ),
+        (None, Some(entra)) => Ok(SqlServerAuthenticationMode::Entra(entra)),
+        (mode, None) => Ok(mode.unwrap_or(SqlServerAuthenticationMode::SqlServer)),
+    }
+}
+
+/// Validate DBX's authentication option before selecting a native or legacy driver.
+/// JDBC's existing `integratedSecurity` option is intentionally left to that driver.
+pub fn validate_sqlserver_authentication(url_params: Option<&str>, driver_profile: Option<&str>) -> Result<(), String> {
+    let mode = sqlserver_authentication_mode(url_params)?;
+    if matches!(mode, SqlServerAuthenticationMode::Entra(_)) {
+        if driver_profile.is_some_and(|profile| profile.trim().eq_ignore_ascii_case(SQLSERVER_LEGACY_DRIVER_PROFILE)) {
+            return Err(
+                "Microsoft Entra authentication requires the native SQL Server driver; disable legacy compatibility mode."
+                    .to_string(),
+            );
+        }
+        sqlserver_tls_policy(mode, url_params)?;
+    }
+    if mode == SqlServerAuthenticationMode::Windows {
+        if driver_profile.is_some_and(|profile| profile.trim().eq_ignore_ascii_case(SQLSERVER_LEGACY_DRIVER_PROFILE)) {
+            return Err(
+                "SQL Server Windows authentication requires the native SQL Server driver; disable legacy compatibility mode."
+                    .to_string(),
+            );
+        }
+        if !cfg!(windows) {
+            return Err(SQLSERVER_WINDOWS_AUTH_PLATFORM_ERROR.to_string());
+        }
+        sqlserver_tls_policy(mode, url_params)?;
+    }
+    Ok(())
+}
+
+/// Whether DBX's native authentication option requests the current Windows process identity.
+pub fn sqlserver_uses_windows_authentication(url_params: Option<&str>) -> Result<bool, String> {
+    Ok(sqlserver_authentication_mode(url_params)? == SqlServerAuthenticationMode::Windows)
+}
+
 pub fn sqlserver_native_encryption_disabled(url_params: Option<&str>) -> bool {
     let Some(params) = url_params.map(str::trim).filter(|params| !params.is_empty()) else {
         return false;
     };
 
-    params.trim_start_matches('?').split(['&', ';']).filter_map(|pair| pair.split_once('=')).any(|(key, value)| {
+    let parts = sqlserver_authentication_param_parts(params)
+        .unwrap_or_else(|_| params.trim_start_matches('?').split(['&', ';']).collect());
+    parts.into_iter().filter_map(|pair| pair.split_once('=')).any(|(key, value)| {
         let key = key.trim();
-        let value = value.trim().to_ascii_lowercase();
-        let disabled = matches!(value.as_str(), "disabled" | "disable" | "false" | "0" | "off" | "no");
+        let value = value.trim();
+        let value = value.strip_prefix('{').and_then(|v| v.strip_suffix('}')).unwrap_or(value).trim();
+        let disabled =
+            matches!(value.to_ascii_lowercase().as_str(), "disabled" | "disable" | "false" | "0" | "off" | "no");
         (key.eq_ignore_ascii_case("sqlserverEncryption") || key.eq_ignore_ascii_case("encrypt")) && disabled
     })
 }
@@ -478,48 +803,225 @@ fn is_sqlserver_tls_handshake_error(error: &str) -> bool {
     error.contains("tls") && (error.contains("handshake") || error.contains("eof") || error.contains("performing i/o"))
 }
 
+/// Server certificate verification requested with `trustServerCertificate=false`
+/// (or by default for Windows authentication).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SqlServerCertificateVerification {
+    /// CA certificate (`.pem`, `.crt` or `.der`) from `sslrootcert`; system roots when absent.
+    ca_file: Option<String>,
+    /// Name from `hostNameInCertificate`, used instead of the connection host for the TLS check.
+    host_name: Option<String>,
+}
+
+/// TLS policy for native SQL Server connections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SqlServerTlsPolicy {
+    /// SQL Server username/password default: attempt TLS (trust_cert) and fall back to Off/NotSupported.
+    LegacyCompatible,
+    /// Require TLS (`EncryptionLevel::Required`) and verify the server certificate chain and host name.
+    /// Never falls back to `Off` or `NotSupported`.
+    RequiredVerified(SqlServerCertificateVerification),
+    /// Require TLS (`EncryptionLevel::Required`) with explicit opt-in (`trustServerCertificate=true`)
+    /// to accept a self-signed certificate. Never falls back to `Off` or `NotSupported`.
+    RequiredTrustServerCertificate,
+}
+
+fn parse_sqlserver_certificate_verification_options(
+    url_params: Option<&str>,
+) -> Result<SqlServerCertificateVerification, String> {
+    use dbx_types::models::connection::sqlserver_url_param;
+
+    let non_empty = |value: Option<String>| value.map(|value| value.trim().to_owned()).filter(|v| !v.is_empty());
+    let ca_file = non_empty(sqlserver_url_param(url_params, "sslrootcert")?);
+    let host_name = non_empty(sqlserver_url_param(url_params, "hostNameInCertificate")?);
+    if let Some(name) = &host_name {
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+            return Err("Invalid SQL Server hostNameInCertificate URL parameter".into());
+        }
+    }
+    Ok(SqlServerCertificateVerification { ca_file, host_name })
+}
+
+fn sqlserver_certificate_verification(
+    url_params: Option<&str>,
+) -> Result<Option<SqlServerCertificateVerification>, String> {
+    use dbx_types::models::connection::sqlserver_url_param;
+
+    let Some(trust) = sqlserver_url_param(url_params, "trustServerCertificate")? else {
+        return Ok(None);
+    };
+    match trust.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "1" => return Ok(None),
+        "false" | "no" | "0" => {}
+        _ => return Err("Invalid SQL Server trustServerCertificate URL parameter: expected true or false".into()),
+    }
+    if sqlserver_native_encryption_disabled(url_params) {
+        return Err("trustServerCertificate=false cannot be combined with encrypt=false".into());
+    }
+    Ok(Some(parse_sqlserver_certificate_verification_options(url_params)?))
+}
+
+fn sqlserver_tls_policy(
+    auth_mode: SqlServerAuthenticationMode,
+    url_params: Option<&str>,
+) -> Result<SqlServerTlsPolicy, String> {
+    use dbx_types::models::connection::sqlserver_url_param;
+
+    match auth_mode {
+        SqlServerAuthenticationMode::SqlServer => match sqlserver_certificate_verification(url_params)? {
+            Some(verification) => Ok(SqlServerTlsPolicy::RequiredVerified(verification)),
+            None => Ok(SqlServerTlsPolicy::LegacyCompatible),
+        },
+        // Windows and Entra sign-ins send credentials or a bearer token, so they verify the server by default.
+        SqlServerAuthenticationMode::Windows | SqlServerAuthenticationMode::Entra(_) => {
+            if sqlserver_native_encryption_disabled(url_params) {
+                let method = if auth_mode == SqlServerAuthenticationMode::Windows {
+                    "SQL Server Windows authentication"
+                } else {
+                    "Microsoft Entra authentication"
+                };
+                return Err(format!(
+                    "{method} requires TLS encryption and cannot be combined with encrypt=false or sqlserverEncryption=disabled."
+                ));
+            }
+            let trust = sqlserver_url_param(url_params, "trustServerCertificate")?;
+            match trust.as_deref().map(|value| value.trim().to_ascii_lowercase()).as_deref() {
+                None | Some("false" | "no" | "0") => Ok(SqlServerTlsPolicy::RequiredVerified(
+                    parse_sqlserver_certificate_verification_options(url_params)?,
+                )),
+                Some("true" | "yes" | "1") => Ok(SqlServerTlsPolicy::RequiredTrustServerCertificate),
+                Some(_) => {
+                    Err("Invalid SQL Server trustServerCertificate URL parameter: expected true or false".into())
+                }
+            }
+        }
+    }
+}
+
 async fn try_connect(
     host: &str,
     port: u16,
     port_explicit: bool,
-    user: &str,
-    pass: &str,
+    authentication: &AuthMethod,
     database: Option<&str>,
     encryption: tiberius::EncryptionLevel,
+    verification: Option<&SqlServerCertificateVerification>,
     timeout: Duration,
 ) -> Result<SqlServerClient, String> {
-    let mut config = Config::new();
-    let endpoint = sqlserver_endpoint(host);
-    let uses_named_instance_resolution = sqlserver_uses_named_instance_resolution(&endpoint, port, port_explicit);
-    config.host(endpoint.host);
-    if let Some(instance_name) = endpoint.instance_name.filter(|_| uses_named_instance_resolution) {
-        config.instance_name(instance_name);
-    } else {
-        config.port(port);
-    }
-    config.authentication(AuthMethod::sql_server(user, pass));
-    if let Some(db) = database {
-        config.database(db);
-    }
-    config.trust_cert();
-    config.encryption(encryption);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let (mut current_host, parsed_port) = dbx_types::models::connection::normalize_sqlserver_host_port(host);
+    let mut current_port = parsed_port.unwrap_or(port);
+    let mut current_port_explicit = port_explicit || parsed_port.is_some();
+    let mut redirects = 0;
 
-    let tcp = if uses_named_instance_resolution {
-        tokio::time::timeout(timeout, TcpStream::connect_named(&config))
-            .await
-            .map_err(|_| format!("SQL Server connection timed out ({}s)", timeout.as_secs()))?
-            .map_err(|e| format!("SQL Server connection failed: {e}"))?
-    } else {
-        tokio::time::timeout(timeout, TcpStream::connect(config.get_addr()))
-            .await
-            .map_err(|_| format!("SQL Server connection timed out ({}s)", timeout.as_secs()))?
-            .map_err(|e| format!("SQL Server connection failed: {e}"))?
-    };
-    let client = tokio::time::timeout(timeout, Client::connect(config, tcp.compat_write()))
-        .await
-        .map_err(|_| format!("SQL Server handshake timed out ({}s)", timeout.as_secs()))?
-        .map_err(|e| format!("SQL Server connection failed: {e}"))?;
-    Ok(SqlServerClient::new(client))
+    loop {
+        let mut config = Config::new();
+        let endpoint = sqlserver_endpoint(&current_host);
+        let uses_named_instance_resolution =
+            sqlserver_uses_named_instance_resolution(&endpoint, current_port, current_port_explicit);
+        config.host(endpoint.host);
+        if let Some(instance_name) = endpoint.instance_name.filter(|_| uses_named_instance_resolution) {
+            config.instance_name(instance_name);
+        } else {
+            config.port(current_port);
+        }
+        config.authentication(authentication.clone());
+        if let Some(db) = database {
+            config.database(db);
+        }
+        // The TCP address is taken before `hostNameInCertificate` replaces the host used for the TLS check.
+        let tcp_host = if endpoint.host.is_empty() { "localhost".to_string() } else { endpoint.host.to_string() };
+        let tcp_port = current_port;
+        match verification {
+            Some(verification) => {
+                if let Some(ca_file) = &verification.ca_file {
+                    config.trust_cert_ca(ca_file);
+                }
+                // Routed connections are checked against the host the server redirected to.
+                if let Some(host_name) = verification.host_name.as_deref().filter(|_| redirects == 0) {
+                    if uses_named_instance_resolution {
+                        return Err("hostNameInCertificate cannot be used with a named instance resolved through \
+                                    SQL Server Browser; set the instance port explicitly"
+                            .into());
+                    }
+                    config.host(host_name);
+                }
+            }
+            None => config.trust_cert(),
+        }
+        config.encryption(encryption);
+
+        let remaining_connect = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_connect.is_zero() {
+            return Err(format!("SQL Server connection timed out ({}s)", timeout.as_secs()));
+        }
+
+        let tcp = if uses_named_instance_resolution {
+            tokio::time::timeout(remaining_connect, TcpStream::connect_named(&config))
+                .await
+                .map_err(|_| format!("SQL Server connection timed out ({}s)", timeout.as_secs()))?
+                .map_err(|e| {
+                    if redirects > 0 {
+                        format!("SQL Server connection on routed address `{current_host}:{current_port}` failed: {e}")
+                    } else {
+                        format!("SQL Server connection failed: {e}")
+                    }
+                })?
+        } else {
+            dbx_driver_support::dns_cache::connect_tcp_cached(&tcp_host, tcp_port, remaining_connect).await.map_err(
+                |err| match err {
+                    dbx_driver_support::dns_cache::TcpConnectError::Timeout => {
+                        format!("SQL Server connection timed out ({}s)", timeout.as_secs())
+                    }
+                    dbx_driver_support::dns_cache::TcpConnectError::Io(e) => {
+                        if redirects > 0 {
+                            format!(
+                                "SQL Server connection on routed address `{current_host}:{current_port}` failed: {e}"
+                            )
+                        } else {
+                            format!("SQL Server connection failed: {e}")
+                        }
+                    }
+                },
+            )?
+        };
+        let _ = tcp.set_nodelay(true);
+
+        let remaining_handshake = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_handshake.is_zero() {
+            return Err(format!("SQL Server handshake timed out ({}s)", timeout.as_secs()));
+        }
+
+        let client = match tokio::time::timeout(remaining_handshake, Client::connect(config, tcp.compat_write())).await
+        {
+            Ok(Ok(client)) => client,
+            Ok(Err(tiberius::error::Error::Routing { host: routed_host, port: routed_port })) => {
+                redirects += 1;
+                if redirects > SQLSERVER_MAX_ROUTING_REDIRECTS {
+                    return Err(format!(
+                        "SQL Server routing failed: exceeded maximum routing redirects ({SQLSERVER_MAX_ROUTING_REDIRECTS})"
+                    ));
+                }
+                log::info!(
+                    "SQL Server redirected connection to routed address `{routed_host}:{routed_port}` (redirect {redirects}/{SQLSERVER_MAX_ROUTING_REDIRECTS})"
+                );
+                current_host = routed_host;
+                current_port = routed_port;
+                current_port_explicit = true;
+                continue;
+            }
+            Ok(Err(e)) => {
+                return Err(if redirects > 0 {
+                    format!("SQL Server connection on routed address `{current_host}:{current_port}` failed: {e}")
+                } else {
+                    format!("SQL Server connection failed: {e}")
+                });
+            }
+            Err(_) => return Err(format!("SQL Server handshake timed out ({}s)", timeout.as_secs())),
+        };
+
+        return Ok(SqlServerClient::new(client));
+    }
 }
 
 fn row_to_json(row: &tiberius::Row) -> Vec<serde_json::Value> {
@@ -800,8 +1302,10 @@ fn server_messages_query_result(messages: Vec<String>, start: Instant) -> Option
         QueryResult {
             columns: vec![],
             column_types: vec![],
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![],
             spatial_columns: vec![],
+            raw_key_cells: Vec::new(),
             spatial_values: vec![],
             rows: vec![],
             affected_rows: 0,
@@ -826,7 +1330,8 @@ async fn collect_first_result_limited(
     sql: &str,
     query: &SqlServerUnsafeTypeQuery,
     progress_clock: Option<&crate::execution::StreamProgressClock>,
-) -> Result<QueryResult, String> {
+    stop_at_row_limit: bool,
+) -> Result<(QueryResult, bool), String> {
     let row_limit = query_result_row_limit(max_rows);
     let mut remaining_offset = result_offset;
     let mut columns: Vec<String> = vec![];
@@ -862,33 +1367,84 @@ async fn collect_first_result_limited(
                     spatial_values.push(srids);
                 } else {
                     truncated = true;
+                    if stop_at_row_limit {
+                        // The caller only asked for `row_limit` rows. Reading the
+                        // rest of a large result set costs ~10-15us per row on
+                        // the TDS side (a 1M-row query then keeps the UI busy
+                        // for 10s+ while the grid shows 100 rows), so abandon
+                        // the stream and let the caller reset the connection.
+                        return collect_first_result_finish(
+                            columns,
+                            column_types,
+                            rows,
+                            spatial_values,
+                            spatial_values_builder,
+                            query,
+                            sql,
+                            start,
+                            true,
+                            true,
+                        );
+                    }
                 }
             }
             QueryItem::Row(_) => {}
         }
     }
 
+    collect_first_result_finish(
+        columns,
+        column_types,
+        rows,
+        spatial_values,
+        spatial_values_builder,
+        query,
+        sql,
+        start,
+        truncated,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_first_result_finish(
+    mut columns: Vec<String>,
+    mut column_types: Vec<String>,
+    rows: Vec<Vec<serde_json::Value>>,
+    spatial_values: Vec<Vec<Option<u32>>>,
+    spatial_values_builder: SpatialColumnBuilder,
+    query: &SqlServerUnsafeTypeQuery,
+    sql: &str,
+    start: Instant,
+    truncated: bool,
+    stopped_early: bool,
+) -> Result<(QueryResult, bool), String> {
     restore_sqlserver_blank_column_names(&mut columns, sql);
     restore_sqlserver_unsafe_column_types(&mut column_types, query);
 
     let (spatial_columns, spatial_values) = spatial_values_builder.finish_with_values(spatial_values);
-    Ok(QueryResult {
-        columns,
-        column_types,
-        column_sortables: vec![],
-        spatial_columns,
-        spatial_values,
-        rows,
-        affected_rows: 0,
-        execution_time_ms: start.elapsed().as_millis(),
-        server_execute_time_us: None,
-        query_timings_ms: None,
-        truncated,
-        session_id: None,
-        has_more: false,
-        elasticsearch_raw_body: None,
-        messages: Vec::new(),
-    })
+    Ok((
+        QueryResult {
+            columns,
+            column_types,
+            deferred_large_value_cells: Vec::new(),
+            column_sortables: vec![],
+            spatial_columns,
+            raw_key_cells: Vec::new(),
+            spatial_values,
+            rows,
+            affected_rows: 0,
+            execution_time_ms: start.elapsed().as_millis(),
+            server_execute_time_us: None,
+            query_timings_ms: None,
+            truncated,
+            session_id: None,
+            has_more: false,
+            elasticsearch_raw_body: None,
+            messages: Vec::new(),
+        },
+        stopped_early,
+    ))
 }
 
 struct SqlServerResultSet {
@@ -1383,7 +1939,7 @@ fn build_sqlserver_unsafe_type_query(
                 if !has_top_level_top(&inner) {
                     // TOP cannot combine with OFFSET/FETCH in the same query
                     // scope, and an OFFSET/FETCH tail already makes ORDER BY
-                    // legal inside a derived table, so the TOP (100) PERCENT
+                    // legal inside a derived table, so the TOP 100 PERCENT
                     // crutch is only needed for plain ORDER BY clauses.
                     if !top_level_sqlserver_tokens(&order_by).iter().any(|token| token.text == "OFFSET") {
                         inner = add_sqlserver_top_percent(&inner);
@@ -1423,7 +1979,9 @@ fn add_sqlserver_top_percent(sql: &str) -> String {
         Some(token) if matches!(token.text.as_str(), "ALL" | "DISTINCT") => token.start + token.text.len(),
         _ => tokens[select_index].start + "SELECT".len(),
     };
-    format!("{} TOP (100) PERCENT{}", &sql[..insert_end], &sql[insert_end..])
+    let rest = &sql[insert_end..];
+    let separator = if rest.starts_with(char::is_whitespace) { "" } else { " " };
+    format!("{} {} PERCENT{separator}{rest}", &sql[..insert_end], sqlserver_select_top_clause(100))
 }
 
 fn is_sqlserver_unsafe_column(column: &SqlServerDescribedColumn) -> bool {
@@ -1620,6 +2178,14 @@ fn is_single_sqlserver_select(sql: &str) -> bool {
     normalized_sqlserver_select_statement(&statements[0]).is_some()
 }
 
+/// Abandoning a stream also cancels the server's remaining work. Require a
+/// parsed query so EXEC, DML OUTPUT and scripts (including statements separated
+/// without semicolons) cannot lose side effects after their first result set.
+fn sqlserver_can_stop_at_row_limit(sql: &str) -> bool {
+    is_single_sqlserver_select(sql)
+        && matches!(Parser::parse_sql(&MsSqlDialect {}, sql).as_deref(), Ok([Statement::Query(_)]))
+}
+
 fn sqlserver_source_column_name(index: usize) -> String {
     format!("dbx_col_{}", index + 1)
 }
@@ -1801,8 +2367,10 @@ fn push_sqlserver_result_set(results: &mut Vec<QueryResult>, result: Option<SqlS
         results.push(QueryResult {
             columns: result.columns,
             column_types: result.column_types,
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![],
             spatial_columns: vec![],
+            raw_key_cells: Vec::new(),
             spatial_values: vec![],
             rows: result.rows,
             affected_rows: 0,
@@ -1861,8 +2429,10 @@ fn push_sqlserver_ordered_events(
                     result: QueryResult {
                         columns: vec![],
                         column_types: vec![],
+                        deferred_large_value_cells: Vec::new(),
                         column_sortables: vec![],
                         spatial_columns: vec![],
+                        raw_key_cells: Vec::new(),
                         spatial_values: vec![],
                         rows: vec![],
                         affected_rows,
@@ -2576,6 +3146,7 @@ fn sqlserver_completion_candidate_kind(object_type: &str) -> crate::types::Compl
 }
 
 fn sqlserver_completion_assistant_sql(request: &crate::types::CompletionAssistantRequest, limit: usize) -> String {
+    let top = sqlserver_select_top_clause(limit);
     let object_kinds = if request.object_kinds.is_empty() {
         vec![crate::types::CompletionAssistantObjectKind::Table, crate::types::CompletionAssistantObjectKind::View]
     } else {
@@ -2603,10 +3174,16 @@ fn sqlserver_completion_assistant_sql(request: &crate::types::CompletionAssistan
         && object_kinds.iter().any(crate::types::CompletionAssistantObjectKind::is_table_like)
     {
         let object_like = sqlserver_completion_object_search_clause(request, &like_pattern);
+        // NOTE: Any session that creates a temp table inside an open transaction
+        // keeps its tempdb catalog rows locked until it commits. A READ COMMITTED
+        // scan of `tempdb.sys.all_objects` waits on those rows with no timeout,
+        // holding the only SQL Server metadata connection, so every later
+        // metadata request fails with the pool-busy error. Completion only needs
+        // candidate names, so dirty catalog reads are acceptable here.
         queries.push(format!(
-            "SELECT TOP ({limit}) o.name, s.name AS schema_name, 'TABLE' AS object_type, CAST(NULL AS NVARCHAR(128)) AS parent_schema, CAST(NULL AS NVARCHAR(128)) AS parent_name, CAST(NULL AS NVARCHAR(MAX)) AS object_comment, CAST(NULL AS NVARCHAR(128)) AS data_type \
-             FROM tempdb.sys.all_objects o \
-             JOIN tempdb.sys.schemas s ON s.schema_id = o.schema_id \
+            "SELECT {top} o.name, s.name AS schema_name, 'TABLE' AS object_type, CAST(NULL AS NVARCHAR(128)) AS parent_schema, CAST(NULL AS NVARCHAR(128)) AS parent_name, CAST(NULL AS NVARCHAR(MAX)) AS object_comment, CAST(NULL AS NVARCHAR(128)) AS data_type \
+             FROM tempdb.sys.all_objects o WITH (NOLOCK) \
+             JOIN tempdb.sys.schemas s WITH (NOLOCK) ON s.schema_id = o.schema_id \
              WHERE o.type = 'U' {object_like}"
         ));
         return format!("SELECT * FROM ({}) AS dbx_completion ORDER BY name", queries.remove(0));
@@ -2614,7 +3191,7 @@ fn sqlserver_completion_assistant_sql(request: &crate::types::CompletionAssistan
     if object_kinds.iter().any(|kind| matches!(kind, crate::types::CompletionAssistantObjectKind::Schema)) {
         let schema_like = like_clause.replace("name_expr", "s.name");
         queries.push(format!(
-            "SELECT TOP ({limit}) s.name, s.name AS schema_name, 'SCHEMA' AS object_type, CAST(NULL AS NVARCHAR(128)) AS parent_schema, CAST(NULL AS NVARCHAR(128)) AS parent_name, CAST(NULL AS NVARCHAR(MAX)) AS object_comment, CAST(NULL AS NVARCHAR(128)) AS data_type \
+            "SELECT {top} s.name, s.name AS schema_name, 'SCHEMA' AS object_type, CAST(NULL AS NVARCHAR(128)) AS parent_schema, CAST(NULL AS NVARCHAR(128)) AS parent_name, CAST(NULL AS NVARCHAR(MAX)) AS object_comment, CAST(NULL AS NVARCHAR(128)) AS data_type \
              FROM sys.schemas s \
              WHERE s.name NOT IN ('guest','INFORMATION_SCHEMA','sys') {schema_like}"
         ));
@@ -2650,12 +3227,12 @@ fn sqlserver_completion_assistant_sql(request: &crate::types::CompletionAssistan
         let object_like = sqlserver_completion_object_search_clause(request, &like_pattern);
         let object_visibility = sqlserver_visible_object_predicate();
         let data_type = if object_kinds.iter().any(crate::types::CompletionAssistantObjectKind::is_routine_like) {
-            "CASE WHEN o.type IN ('IF','TF','FT') THEN 'table' ELSE (SELECT TOP (1) TYPE_NAME(p.user_type_id) FROM sys.parameters p WHERE p.object_id = o.object_id AND p.parameter_id = 0) END"
+            "CASE WHEN o.type IN ('IF','TF','FT') THEN 'table' ELSE (SELECT TOP 1 TYPE_NAME(p.user_type_id) FROM sys.parameters p WHERE p.object_id = o.object_id AND p.parameter_id = 0) END"
         } else {
             "CAST(NULL AS NVARCHAR(128))"
         };
         queries.push(format!(
-            "SELECT TOP ({limit}) o.name, s.name AS schema_name, \
+            "SELECT {top} o.name, s.name AS schema_name, \
              CASE o.type WHEN 'U' THEN 'TABLE' WHEN 'V' THEN 'VIEW' WHEN 'P' THEN 'PROCEDURE' WHEN 'FN' THEN 'FUNCTION' WHEN 'IF' THEN 'FUNCTION' WHEN 'TF' THEN 'FUNCTION' WHEN 'FS' THEN 'FUNCTION' WHEN 'FT' THEN 'FUNCTION' ELSE o.type_desc END AS object_type, \
              CAST(NULL AS NVARCHAR(128)) AS parent_schema, CAST(NULL AS NVARCHAR(128)) AS parent_name, ep.value AS object_comment, {data_type} AS data_type \
              FROM sys.objects o \
@@ -2666,7 +3243,17 @@ fn sqlserver_completion_assistant_sql(request: &crate::types::CompletionAssistan
         ));
     }
     if object_kinds.iter().any(|kind| matches!(kind, crate::types::CompletionAssistantObjectKind::Column)) {
-        let column_like = like_clause.replace("name_expr", "c.name");
+        // The shared object-search clause matches `o.name`/`ep.value`, which do
+        // not exist in the sys.columns query, so the column branch builds its
+        // own predicate and repeats the comment match against MS_Description
+        // when the caller asked for comment search (#15007).
+        let column_like = if like_pattern == "%" {
+            String::new()
+        } else if request.search_in_comments {
+            format!(" AND (LOWER(c.name) LIKE LOWER('{like_pattern}') ESCAPE '\\' OR LOWER(COALESCE(ep.value, '')) LIKE LOWER('{like_pattern}') ESCAPE '\\') ")
+        } else {
+            format!(" AND LOWER(c.name) LIKE LOWER('{like_pattern}') ESCAPE '\\' ")
+        };
         let parent_table_filter = request
             .parent_name
             .as_deref()
@@ -2675,23 +3262,24 @@ fn sqlserver_completion_assistant_sql(request: &crate::types::CompletionAssistan
             .unwrap_or_default();
         let object_visibility = sqlserver_visible_object_predicate();
         queries.push(format!(
-            "SELECT TOP ({limit}) c.name, s.name AS schema_name, 'COLUMN' AS object_type, s.name AS parent_schema, o.name AS parent_name, CAST(NULL AS NVARCHAR(MAX)) AS object_comment, TYPE_NAME(c.user_type_id) AS data_type \
+            "SELECT {top} c.name, s.name AS schema_name, 'COLUMN' AS object_type, s.name AS parent_schema, o.name AS parent_name, ep.value AS object_comment, TYPE_NAME(c.user_type_id) AS data_type \
              FROM sys.columns c \
              JOIN sys.objects o ON o.object_id = c.object_id \
              JOIN sys.schemas s ON s.schema_id = o.schema_id \
+             OUTER APPLY (SELECT CAST(ep.value AS NVARCHAR(MAX)) AS value FROM sys.extended_properties ep WHERE ep.class = 1 AND ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.name = N'MS_Description') ep \
              WHERE o.type IN ('U','V') AND {object_visibility} {schema_filter} {parent_table_filter} {column_like} ORDER BY c.column_id"
         ));
     }
 
     if queries.is_empty() {
-        "SELECT TOP (0) CAST('' AS NVARCHAR(128)) AS name, CAST('' AS NVARCHAR(128)) AS schema_name, CAST('' AS NVARCHAR(60)) AS object_type, CAST(NULL AS NVARCHAR(128)) AS parent_schema, CAST(NULL AS NVARCHAR(128)) AS parent_name, CAST(NULL AS NVARCHAR(MAX)) AS object_comment, CAST(NULL AS NVARCHAR(128)) AS data_type".to_string()
+        "SELECT TOP 0 CAST('' AS NVARCHAR(128)) AS name, CAST('' AS NVARCHAR(128)) AS schema_name, CAST('' AS NVARCHAR(60)) AS object_type, CAST(NULL AS NVARCHAR(128)) AS parent_schema, CAST(NULL AS NVARCHAR(128)) AS parent_name, CAST(NULL AS NVARCHAR(MAX)) AS object_comment, CAST(NULL AS NVARCHAR(128)) AS data_type".to_string()
     } else if columns_only && queries.len() == 1 {
         // Preserve sys.columns.column_id order for SELECT * expansion.
         queries.remove(0)
     } else if queries.len() == 1 {
         format!("SELECT * FROM ({}) AS dbx_completion ORDER BY name", queries.remove(0))
     } else {
-        format!("SELECT TOP ({limit}) * FROM ({}) AS dbx_completion ORDER BY name", queries.join(" UNION ALL "))
+        format!("SELECT {top} * FROM ({}) AS dbx_completion ORDER BY name", queries.join(" UNION ALL "))
     }
 }
 
@@ -2799,7 +3387,7 @@ fn sqlserver_list_tables_sql_with_kind(
             )
         }
         (Some(limit), _) => {
-            format!("SELECT TOP ({}) {base_columns} {base_from} {base_where} {order_by}", limit)
+            format!("SELECT {} {base_columns} {base_from} {base_where} {order_by}", sqlserver_select_top_clause(limit))
         }
         _ => {
             format!("SELECT {base_columns} {base_from} {base_where} {order_by}")
@@ -2819,12 +3407,34 @@ fn sqlserver_schema_name_predicate(schema: &str, schema_name_expression: &str) -
     format!("{schema_name_expression} = N'{}'", schema.replace('\'', "''"))
 }
 
-pub fn sqlserver_object_id_expression(schema: &str, table: &str) -> String {
+/// Resolves an unqualified object by name through `sys.objects`.
+///
+/// `OBJECT_SCHEMA_NAME` only exists from SQL Server 2008 on, so the blank-schema
+/// metadata used by DBX's SQL Server object tree failed on SQL Server 2005 with
+/// error 195 ("'OBJECT_SCHEMA_NAME' is not a recognized built-in function
+/// name") right after a table was created. The catalog lookup below keeps the
+/// same "find the object the caller means" semantics on every supported
+/// version: prefer the caller's default schema, then `dbo`, then any other
+/// schema.
+fn sqlserver_unqualified_object_lookup(table: &str, projection: &str) -> String {
     let table = table.replace('\'', "''");
+    format!(
+        "(SELECT TOP 1 {projection} FROM sys.objects dbx_object \
+         WHERE dbx_object.name = N'{table}' AND dbx_object.type IN ('U', 'V') \
+         ORDER BY CASE \
+             WHEN dbx_object.schema_id = SCHEMA_ID(SCHEMA_NAME()) THEN 0 \
+             WHEN dbx_object.schema_id = SCHEMA_ID(N'dbo') THEN 1 \
+             ELSE 2 END, \
+             dbx_object.schema_id)"
+    )
+}
+
+pub fn sqlserver_object_id_expression(schema: &str, table: &str) -> String {
     if schema.trim().is_empty() {
-        return format!("OBJECT_ID(QUOTENAME(N'{table}'))");
+        return sqlserver_unqualified_object_lookup(table, "dbx_object.object_id");
     }
 
+    let table = table.replace('\'', "''");
     let schema = schema.replace('\'', "''");
     format!("OBJECT_ID(QUOTENAME(N'{schema}') + N'.' + QUOTENAME(N'{table}'))")
 }
@@ -2832,8 +3442,8 @@ pub fn sqlserver_object_id_expression(schema: &str, table: &str) -> String {
 fn sqlserver_object_schema_name_predicate(schema: &str, table: &str, schema_name_expression: &str) -> String {
     if schema.trim().is_empty() {
         return format!(
-            "{schema_name_expression} = OBJECT_SCHEMA_NAME({})",
-            sqlserver_object_id_expression(schema, table)
+            "{schema_name_expression} = (SELECT dbx_schema.name FROM sys.schemas dbx_schema WHERE dbx_schema.schema_id = {})",
+            sqlserver_unqualified_object_lookup(table, "dbx_object.schema_id")
         );
     }
 
@@ -2849,8 +3459,8 @@ fn sqlserver_visible_object_predicate() -> &'static str {
 }
 
 fn sqlserver_hidden_schema_names() -> &'static [&'static str] {
+    // The built-in guest schema can hold user objects.
     &[
-        "guest",
         "INFORMATION_SCHEMA",
         "sys",
         "db_owner",
@@ -2924,13 +3534,11 @@ fn sqlserver_list_objects_sql(schema: &str) -> String {
     )
 }
 
-pub async fn list_object_statistics(
-    client: &mut SqlServerClient,
-    schema: &str,
-) -> Result<Vec<ObjectStatistics>, String> {
+/// Exact sizes, but `sys.dm_db_partition_stats` requires VIEW DATABASE STATE.
+fn sqlserver_object_statistics_dmv_sql(schema: &str) -> String {
     let s = schema.replace('\'', "''");
     let object_visibility = sqlserver_visible_object_predicate();
-    let sql = format!(
+    format!(
         "SELECT o.name, \
                 SUM(CASE WHEN ps.index_id IN (0, 1) THEN ps.row_count ELSE 0 END) AS estimated_rows, \
                 SUM(ps.reserved_page_count) * 8192 AS total_bytes \
@@ -2940,8 +3548,58 @@ pub async fn list_object_statistics(
          WHERE s.name = '{s}' AND o.type = 'U' AND {object_visibility} \
          GROUP BY o.object_id, o.name \
          ORDER BY o.name"
-    );
-    let stream = client.query(&*sql, &[]).await.map_err(|e| e.to_string())?;
+    )
+}
+
+/// Same figures from catalog views, which only need the object to be visible to
+/// the login. Rows and bytes are aggregated separately: joining partitions to
+/// allocation units multiplies a partition row per allocation unit, which would
+/// count `rows` several times. LOB units key on partition_id, not hobt_id.
+fn sqlserver_object_statistics_catalog_sql(schema: &str) -> String {
+    let s = schema.replace('\'', "''");
+    let object_visibility = sqlserver_visible_object_predicate();
+    format!(
+        "SELECT o.name, \
+                ISNULL(pr.estimated_rows, 0) AS estimated_rows, \
+                ISNULL(sz.total_bytes, 0) AS total_bytes \
+         FROM sys.objects o \
+         JOIN sys.schemas s ON s.schema_id = o.schema_id \
+         LEFT JOIN (SELECT p.object_id, SUM(p.rows) AS estimated_rows \
+                    FROM sys.partitions p WHERE p.index_id IN (0, 1) \
+                    GROUP BY p.object_id) pr ON pr.object_id = o.object_id \
+         LEFT JOIN (SELECT p.object_id, SUM(au.total_pages) * 8192 AS total_bytes \
+                    FROM sys.partitions p \
+                    JOIN sys.allocation_units au \
+                      ON (au.type IN (1, 3) AND au.container_id = p.hobt_id) \
+                      OR (au.type = 2 AND au.container_id = p.partition_id) \
+                    GROUP BY p.object_id) sz ON sz.object_id = o.object_id \
+         WHERE s.name = '{s}' AND o.type = 'U' AND {object_visibility} \
+         ORDER BY o.name"
+    )
+}
+
+pub async fn list_object_statistics(
+    client: &mut SqlServerClient,
+    schema: &str,
+) -> Result<Vec<ObjectStatistics>, String> {
+    // Without VIEW DATABASE STATE the DMV raises error 262 rather than returning
+    // no rows, so a login that reads the data still saw empty size columns.
+    let dmv_error =
+        match sqlserver_object_statistics_rows(client, schema, &sqlserver_object_statistics_dmv_sql(schema)).await {
+            Ok(statistics) => return Ok(statistics),
+            Err(error) => error,
+        };
+    sqlserver_object_statistics_rows(client, schema, &sqlserver_object_statistics_catalog_sql(schema))
+        .await
+        .map_err(|catalog_error| format!("{dmv_error}; catalog fallback: {catalog_error}"))
+}
+
+async fn sqlserver_object_statistics_rows(
+    client: &mut SqlServerClient,
+    schema: &str,
+    sql: &str,
+) -> Result<Vec<ObjectStatistics>, String> {
+    let stream = client.query(sql, &[]).await.map_err(|e| e.to_string())?;
     let rows = stream.into_first_result().await.map_err(|e| e.to_string())?;
     Ok(rows
         .iter()
@@ -2965,7 +3623,63 @@ pub async fn list_object_statistics(
 }
 
 pub async fn get_columns(client: &mut SqlServerClient, schema: &str, table: &str) -> Result<Vec<ColumnInfo>, String> {
-    Ok(get_column_metadata(client, schema, table).await?.into_iter().map(|metadata| metadata.column).collect())
+    let mut metadata = get_column_metadata(client, schema, table).await?;
+    // A synonym has no columns of its own. The synonym lookup only runs when the
+    // name has no columns, so ordinary tables and views pay no extra round trip.
+    if metadata.is_empty() {
+        if let Some(target) = resolve_synonym_target(client, schema, table).await? {
+            metadata = get_column_metadata(client, &target.schema, &target.name).await?;
+        }
+    }
+    Ok(metadata.into_iter().map(|metadata| metadata.column).collect())
+}
+
+/// The table or view a synonym stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlServerSynonymTarget {
+    pub schema: String,
+    pub name: String,
+    pub is_view: bool,
+}
+
+fn sqlserver_synonym_target_sql() -> &'static str {
+    // Only a base object in the current database can be read with the local catalog
+    // views, so synonyms that name another database or a linked server resolve to nothing.
+    "SELECT SCHEMA_NAME(o.schema_id) AS target_schema, o.name AS target_name, o.type AS target_type \
+     FROM sys.synonyms sn \
+     JOIN sys.schemas s ON s.schema_id = sn.schema_id \
+     JOIN sys.objects o ON o.object_id = OBJECT_ID(sn.base_object_name) \
+     WHERE s.name = COALESCE(NULLIF(@P1, N''), SCHEMA_NAME()) \
+       AND sn.name = @P2 \
+       AND PARSENAME(sn.base_object_name, 4) IS NULL \
+       AND (PARSENAME(sn.base_object_name, 3) IS NULL OR PARSENAME(sn.base_object_name, 3) = DB_NAME()) \
+       AND o.type IN ('U', 'V')"
+}
+
+/// Resolves `schema.name` to the table or view behind it when it is a synonym.
+///
+/// Returns `None` for a name that is not a synonym, and for a synonym whose base object is
+/// missing, is not a table or view, or lives in another database or on a linked server.
+pub async fn resolve_synonym_target(
+    client: &mut SqlServerClient,
+    schema: &str,
+    name: &str,
+) -> Result<Option<SqlServerSynonymTarget>, String> {
+    let schema = schema.trim();
+    let rows = client
+        .query(sqlserver_synonym_target_sql(), &[&schema, &name])
+        .await
+        .map_err(|error| error.to_string())?
+        .into_first_result()
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(row) = rows.first() else { return Ok(None) };
+    let (Some(schema), Some(name)) = (row.get::<&str, _>(0), row.get::<&str, _>(1)) else { return Ok(None) };
+    Ok(Some(SqlServerSynonymTarget {
+        schema: schema.to_string(),
+        name: name.to_string(),
+        is_view: row.get::<&str, _>(2).is_some_and(|object_type| object_type.trim() == "V"),
+    }))
 }
 
 pub async fn get_column_metadata(
@@ -3161,13 +3875,7 @@ fn sqlserver_computed_column_clause(definition: &str, is_persisted: bool) -> Opt
     Some(if is_persisted { format!("AS {expression} PERSISTED") } else { format!("AS {expression}") })
 }
 
-fn sqlserver_columns_sql(schema: &str, table: &str) -> String {
-    let t = table.replace('\'', "''");
-    let schema_filter = sqlserver_object_schema_name_predicate(schema, table, "s.name");
-    // COLUMNPROPERTY keeps hidden/generated flags separate and returns NULL on
-    // SQL Server versions that do not expose a newer property.
-    format!(
-        "SELECT c.name AS COLUMN_NAME, \
+const SQLSERVER_COLUMN_METADATA_SELECT: &str = "c.name AS COLUMN_NAME, \
          ty.name AS DATA_TYPE, \
          CASE WHEN c.is_nullable = 1 THEN 'YES' ELSE 'NO' END AS IS_NULLABLE, \
          dc.definition AS COLUMN_DEFAULT, \
@@ -3191,7 +3899,15 @@ fn sqlserver_columns_sql(schema: &str, table: &str) -> String {
          CONVERT(INT, COLUMNPROPERTY(c.object_id, c.name, 'IsHidden')) AS IS_HIDDEN, \
          CONVERT(INT, COLUMNPROPERTY(c.object_id, c.name, 'GeneratedAlwaysType')) AS GENERATED_ALWAYS_TYPE, \
          cc.definition AS COMPUTED_DEFINITION, \
-         CONVERT(INT, ISNULL(cc.is_persisted, 0)) AS IS_PERSISTED \
+         CONVERT(INT, ISNULL(cc.is_persisted, 0)) AS IS_PERSISTED";
+
+fn sqlserver_columns_sql(schema: &str, table: &str) -> String {
+    let table_name = sqlserver_nstring_literal(table);
+    let schema_filter = sqlserver_object_schema_name_predicate(schema, table, "s.name");
+    // COLUMNPROPERTY keeps hidden/generated flags separate and returns NULL on
+    // SQL Server versions that do not expose a newer property.
+    format!(
+        "SELECT {SQLSERVER_COLUMN_METADATA_SELECT} \
          FROM sys.objects o \
          JOIN sys.schemas s ON s.schema_id = o.schema_id \
          JOIN sys.columns c ON c.object_id = o.object_id \
@@ -3206,7 +3922,7 @@ fn sqlserver_columns_sql(schema: &str, table: &str) -> String {
            WHERE i.is_primary_key = 1 \
          ) pk ON pk.object_id = c.object_id AND pk.column_id = c.column_id \
          OUTER APPLY (SELECT CAST(ep.value AS NVARCHAR(MAX)) AS value FROM sys.extended_properties ep WHERE ep.class = 1 AND ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.name = N'MS_Description') ep \
-         WHERE {schema_filter} AND o.name = '{t}' AND o.type IN ('U','V') \
+         WHERE {schema_filter} AND o.name = {table_name} AND o.type IN ('U','V') \
          ORDER BY c.column_id"
     )
 }
@@ -3222,33 +3938,28 @@ pub async fn list_indexes(client: &mut SqlServerClient, schema: &str, table: &st
         Err(error) => return Err(error.to_string()),
     };
     Ok(rows
-        .iter()
-        .map(|row| {
-            let cols_str = row.get::<&str, _>(1).unwrap_or("");
-            let inc_str = row.get::<&str, _>(5).unwrap_or("");
-            IndexInfo {
-                key_directions: Vec::new(),
-                visibility: None,
-                key_metadata_complete: false,
-                name: row.get::<&str, _>(0).unwrap_or("").to_string(),
-                columns: cols_str.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect(),
-                is_unique: row.get::<bool, _>(2).unwrap_or(false),
-                is_primary: row.get::<bool, _>(3).unwrap_or(false),
-                filter: row.get::<&str, _>(6).map(|s| s.to_string()),
-                index_type: row.get::<&str, _>(4).map(|s| s.to_string()),
-                included_columns: if inc_str.is_empty() {
-                    None
-                } else {
-                    Some(inc_str.split(',').map(|s| s.to_string()).collect())
-                },
-                comment: row.get::<&str, _>(7).filter(|s: &&str| !s.is_empty()).map(|s: &str| s.to_string()),
-                key_is_expression: Vec::new(),
-                column_opclasses: vec![],
-                key_options: Vec::new(),
-                constraint_backed: false,
-            }
-        })
+        .chunk_by(|a, b| a.get::<i32, _>("index_id") == b.get::<i32, _>("index_id"))
+        .map(sqlserver_index_info_from_rows)
         .collect())
+}
+
+// One catalog row per column keeps legal commas in identifiers and makes a
+// key's direction inseparable from its name. INCLUDE columns have no direction.
+fn sqlserver_index_columns<'a>(
+    rows: impl IntoIterator<Item = (&'a str, bool, bool)>,
+) -> (Vec<String>, Vec<String>, Option<Vec<String>>) {
+    let mut keys = Vec::new();
+    let mut directions = Vec::new();
+    let mut included = Vec::new();
+    for (name, is_included, descending) in rows {
+        if is_included {
+            included.push(name.to_string());
+        } else {
+            keys.push(name.to_string());
+            directions.push(if descending { "DESC" } else { "ASC" }.to_string());
+        }
+    }
+    (keys, directions, (!included.is_empty()).then_some(included))
 }
 
 async fn sqlserver_index_rows(client: &mut SqlServerClient, sql: &str) -> Result<Vec<Row>, tiberius::error::Error> {
@@ -3287,26 +3998,15 @@ fn sqlserver_indexes_sql_with_filter_definition(schema: &str, table: &str, inclu
     let unfiltered_predicate = if include_filter_definition { " AND i.has_filter = 0" } else { "" };
     let object_id = sqlserver_object_id_expression(schema, table);
     format!(
-        "SELECT i.name, \
-         STUFF((SELECT ',' + c2.name \
-                FROM sys.index_columns ic2 \
-                JOIN sys.columns c2 ON ic2.object_id = c2.object_id AND ic2.column_id = c2.column_id \
-                WHERE ic2.object_id = i.object_id AND ic2.index_id = i.index_id AND ic2.is_included_column = 0 \
-                ORDER BY ic2.key_ordinal \
-                FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 1, '') AS columns, \
+        "SELECT i.index_id, i.name, c.name AS column_name, ic.is_included_column, ic.is_descending_key, \
          CAST(CASE WHEN i.is_unique = 1 AND i.is_disabled = 0 AND i.is_hypothetical = 0{unfiltered_predicate} THEN 1 ELSE 0 END AS bit) AS is_unique, i.is_primary_key, i.type_desc, \
-         STUFF((SELECT ',' + c3.name \
-                FROM sys.index_columns ic3 \
-                JOIN sys.columns c3 ON ic3.object_id = c3.object_id AND ic3.column_id = c3.column_id \
-                WHERE ic3.object_id = i.object_id AND ic3.index_id = i.index_id AND ic3.is_included_column = 1 \
-                ORDER BY ic3.index_column_id \
-                FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 1, '') AS included_cols, \
-         {filter_definition}, \
-         ep.value AS index_comment \
+         {filter_definition}, ep.value AS index_comment \
          FROM sys.indexes i \
+         LEFT JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+         LEFT JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
          OUTER APPLY (SELECT CAST(ep.value AS NVARCHAR(MAX)) AS value FROM sys.extended_properties ep WHERE ep.major_id = i.object_id AND ep.minor_id = i.index_id AND ep.name = N'MS_Description' AND ep.class = 7) ep \
          WHERE i.object_id = {object_id} AND i.name IS NOT NULL \
-         ORDER BY i.name",
+         ORDER BY i.name, i.index_id, ic.is_included_column, ic.key_ordinal, ic.index_column_id",
     )
 }
 
@@ -3318,21 +4018,11 @@ pub async fn list_foreign_keys(
     let sql = sqlserver_foreign_keys_sql(schema, table);
     let stream = client.query(&*sql, &[]).await.map_err(|e| e.to_string())?;
     let rows = stream.into_first_result().await.map_err(|e| e.to_string())?;
-    Ok(rows
-        .iter()
-        .map(|row| ForeignKeyInfo {
-            name: row.get::<&str, _>(0).unwrap_or("").to_string(),
-            column: row.get::<&str, _>(1).unwrap_or("").to_string(),
-            ref_schema: Some(row.get::<&str, _>(2).unwrap_or("").to_string()),
-            ref_table: row.get::<&str, _>(3).unwrap_or("").to_string(),
-            ref_column: row.get::<&str, _>(4).unwrap_or("").to_string(),
-            on_update: sqlserver_referential_action_from_row(row, 6),
-            on_delete: sqlserver_referential_action_from_row(row, 5),
-        })
-        .collect())
+    Ok(rows.iter().map(sqlserver_foreign_key_info_from_row).collect())
 }
 
 fn sqlserver_foreign_keys_sql(schema: &str, table: &str) -> String {
+    let object_id = sqlserver_object_id_expression(schema, table);
     format!(
         "SELECT fk.name, c.name, SCHEMA_NAME(rt.schema_id), rt.name, rc.name, \
          fk.delete_referential_action, fk.update_referential_action \
@@ -3341,10 +4031,8 @@ fn sqlserver_foreign_keys_sql(schema: &str, table: &str) -> String {
          JOIN sys.columns c ON fkc.parent_object_id = c.object_id AND fkc.parent_column_id = c.column_id \
          JOIN sys.tables rt ON fkc.referenced_object_id = rt.object_id \
          JOIN sys.columns rc ON fkc.referenced_object_id = rc.object_id AND fkc.referenced_column_id = rc.column_id \
-         WHERE fk.parent_object_id = OBJECT_ID('{s}.{t}') \
-         ORDER BY fk.name, fkc.constraint_column_id",
-        s = schema.replace('\'', "''"),
-        t = table.replace('\'', "''")
+         WHERE fk.parent_object_id = {object_id} \
+         ORDER BY fk.name, fkc.constraint_column_id"
     )
 }
 
@@ -3400,13 +4088,12 @@ pub async fn get_table_comment(
 }
 
 pub fn sqlserver_table_comment_sql(schema: &str, table: &str) -> String {
-    let s = schema.replace('\'', "''");
-    let t = table.replace('\'', "''");
+    let object_id = sqlserver_object_id_expression(schema, table);
     format!(
         "SELECT CAST(ep.value AS NVARCHAR(MAX)) \
          FROM sys.extended_properties ep \
          WHERE ep.class = 1 \
-           AND ep.major_id = OBJECT_ID(QUOTENAME('{s}') + '.' + QUOTENAME('{t}')) \
+           AND ep.major_id = {object_id} \
            AND ep.minor_id = 0 \
            AND ep.name = N'MS_Description'"
     )
@@ -3420,25 +4107,11 @@ pub async fn list_triggers(
     let sql = sqlserver_triggers_sql(schema, table);
     let stream = client.query(&*sql, &[]).await.map_err(|e| e.to_string())?;
     let rows = stream.into_first_result().await.map_err(|e| e.to_string())?;
-    Ok(rows
-        .iter()
-        .map(|row| TriggerInfo {
-            name: row.get::<&str, _>(0).unwrap_or("").to_string(),
-            event: row.get::<&str, _>(1).unwrap_or("").to_string(),
-            timing: row.get::<&str, _>(2).unwrap_or("AFTER").to_string(),
-            level: None,
-            condition: None,
-            language: None,
-            enabled: row.get::<bool, _>(4),
-            valid: None,
-            comment: None,
-            created_at: None,
-            statement: row.get::<&str, _>(3).map(str::to_string),
-        })
-        .collect())
+    Ok(rows.iter().map(sqlserver_trigger_info_from_row).collect())
 }
 
 fn sqlserver_triggers_sql(schema: &str, table: &str) -> String {
+    let object_id = sqlserver_object_id_expression(schema, table);
     format!(
         "SELECT t.name, \
          STUFF((SELECT ', ' + te2.type_desc \
@@ -3450,11 +4123,324 @@ fn sqlserver_triggers_sql(schema: &str, table: &str) -> String {
          OBJECT_DEFINITION(t.object_id), \
          CASE WHEN t.is_disabled = 1 THEN CAST(0 AS bit) ELSE CAST(1 AS bit) END \
          FROM sys.triggers t \
-         WHERE t.parent_id = OBJECT_ID('{s}.{t}') \
-         ORDER BY t.name",
-        s = schema.replace('\'', "''"),
-        t = table.replace('\'', "''")
+         WHERE t.parent_id = {object_id} \
+         ORDER BY t.name"
     )
+}
+
+// ---------------------------------------------------------------------------
+// Batched schema-diff metadata
+//
+// A schema comparison reads columns, indexes, foreign keys and triggers for
+// every table it compares. The per-table readers above cost four serial round
+// trips per table, and SQL Server's metadata gate admits one in-flight request
+// per (connection, database), so a 300-table compare pays ~2400 serialized
+// round trips (#14405). The `*_for_tables` readers below resolve the same
+// metadata for a whole table list in one query per category per chunk, with
+// the table name appended as an extra trailing column so rows can be regrouped
+// per table.
+// ---------------------------------------------------------------------------
+
+/// Tables resolved per query when batching schema-diff metadata. Keeps the
+/// generated `IN (...)` list bounded no matter how many tables a schema holds.
+pub const SQLSERVER_BATCH_METADATA_TABLES_PER_QUERY: usize = 200;
+
+fn sqlserver_batch_metadata_chunks(tables: &[String]) -> Vec<&[String]> {
+    if tables.len() <= SQLSERVER_BATCH_METADATA_TABLES_PER_QUERY {
+        return vec![tables];
+    }
+    tables.chunks(SQLSERVER_BATCH_METADATA_TABLES_PER_QUERY).collect()
+}
+
+/// The escaped `N'...'` literal list for a batched `IN (...)` predicate.
+fn sqlserver_batch_table_name_literals(tables: &[String]) -> String {
+    tables.iter().map(|table| sqlserver_nstring_literal(table)).collect::<Vec<_>>().join(", ")
+}
+
+/// Finds the requested-table key a returned row belongs to. SQL Server's
+/// default collations compare object names case-insensitively, so a row can
+/// come back spelled differently from the requested name; map it back onto the
+/// caller's key instead of dropping it.
+fn sqlserver_batch_table_key<V>(result: &std::collections::HashMap<String, V>, table_name: &str) -> Option<String> {
+    if result.contains_key(table_name) {
+        return Some(table_name.to_string());
+    }
+    let needle = table_name.to_lowercase();
+    result.keys().find(|name| name.to_lowercase() == needle).cloned()
+}
+
+pub async fn get_columns_for_tables(
+    client: &mut SqlServerClient,
+    schema: &str,
+    tables: &[String],
+) -> Result<std::collections::HashMap<String, Vec<ColumnInfo>>, String> {
+    let mut result: std::collections::HashMap<String, Vec<ColumnInfo>> =
+        tables.iter().map(|name| (name.clone(), Vec::new())).collect();
+    for chunk in sqlserver_batch_metadata_chunks(tables) {
+        let sql = sqlserver_columns_sql_for_tables(schema, chunk);
+        let stream = client.query(&*sql, &[]).await.map_err(|e| e.to_string())?;
+        let rows = stream.into_first_result().await.map_err(|e| e.to_string())?;
+        for row in &rows {
+            let Some(table_name) = row.get::<&str, _>(17).map(str::to_string) else { continue };
+            let Some(key) = sqlserver_batch_table_key(&result, &table_name) else { continue };
+            if let Some(bucket) = result.get_mut(&key) {
+                bucket.push(sqlserver_column_metadata_from_row(row).column);
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Same SELECT list and joins as [`sqlserver_columns_sql`], with the table name
+/// appended as the trailing column (index 17) and the single-table predicate
+/// widened to an `IN (...)` list over the chunk.
+fn sqlserver_columns_sql_for_tables(schema: &str, tables: &[String]) -> String {
+    let schema_filter = sqlserver_schema_name_predicate(schema, "s.name");
+    format!(
+        "SELECT {SQLSERVER_COLUMN_METADATA_SELECT}, \
+         o.name AS TABLE_NAME \
+         FROM sys.objects o \
+         JOIN sys.schemas s ON s.schema_id = o.schema_id \
+         JOIN sys.columns c ON c.object_id = o.object_id \
+         JOIN sys.types ty ON ty.user_type_id = c.user_type_id \
+         LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id \
+         LEFT JOIN sys.identity_columns ic ON ic.object_id = c.object_id AND ic.column_id = c.column_id \
+         LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id \
+         LEFT JOIN ( \
+           SELECT ic.object_id, ic.column_id \
+           FROM sys.indexes i \
+           JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+           WHERE i.is_primary_key = 1 \
+         ) pk ON pk.object_id = c.object_id AND pk.column_id = c.column_id \
+         OUTER APPLY (SELECT CAST(ep.value AS NVARCHAR(MAX)) AS value FROM sys.extended_properties ep WHERE ep.class = 1 AND ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.name = N'MS_Description') ep \
+         WHERE {schema_filter} AND o.name IN ({tables}) AND o.type IN ('U','V') \
+         ORDER BY o.name, c.column_id",
+        tables = sqlserver_batch_table_name_literals(tables),
+    )
+}
+
+pub async fn list_indexes_for_tables(
+    client: &mut SqlServerClient,
+    schema: &str,
+    tables: &[String],
+) -> Result<std::collections::HashMap<String, Vec<IndexInfo>>, String> {
+    let mut result: std::collections::HashMap<String, Vec<IndexInfo>> =
+        tables.iter().map(|name| (name.clone(), Vec::new())).collect();
+    for chunk in sqlserver_batch_metadata_chunks(tables) {
+        let sql = sqlserver_indexes_sql_for_tables(schema, chunk);
+        let rows = match sqlserver_index_rows(client, &sql).await {
+            Ok(rows) => rows,
+            Err(error) if sqlserver_filter_definition_missing(&error) => {
+                sqlserver_index_rows(client, &sqlserver_legacy_indexes_sql_for_tables(schema, chunk))
+                    .await
+                    .map_err(|error| error.to_string())?
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        for group in rows.chunk_by(|left, right| {
+            left.get::<i32, _>("object_id") == right.get::<i32, _>("object_id")
+                && left.get::<i32, _>("index_id") == right.get::<i32, _>("index_id")
+        }) {
+            let Some(table_name) = group[0].get::<&str, _>("TABLE_NAME") else { continue };
+            let Some(key) = sqlserver_batch_table_key(&result, table_name) else { continue };
+            if let Some(bucket) = result.get_mut(&key) {
+                bucket.push(sqlserver_index_info_from_rows(group));
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Batched variant of [`sqlserver_indexes_sql`]: the per-table
+/// `i.object_id = {object_id}` predicate becomes a join through `sys.objects`
+/// over the chunk, with the table name used to route the rows.
+fn sqlserver_indexes_sql_for_tables(schema: &str, tables: &[String]) -> String {
+    sqlserver_indexes_sql_for_tables_with_filter_definition(schema, tables, true)
+}
+
+fn sqlserver_legacy_indexes_sql_for_tables(schema: &str, tables: &[String]) -> String {
+    sqlserver_indexes_sql_for_tables_with_filter_definition(schema, tables, false)
+}
+
+fn sqlserver_indexes_sql_for_tables_with_filter_definition(
+    schema: &str,
+    tables: &[String],
+    include_filter_definition: bool,
+) -> String {
+    let filter_definition = if include_filter_definition {
+        "i.filter_definition"
+    } else {
+        "CAST(NULL AS NVARCHAR(MAX)) AS filter_definition"
+    };
+    let unfiltered_predicate = if include_filter_definition { " AND i.has_filter = 0" } else { "" };
+    let schema_filter = sqlserver_schema_name_predicate(schema, "s.name");
+    format!(
+        "SELECT i.index_id, i.name, c.name AS column_name, ic.is_included_column, ic.is_descending_key, \
+         CAST(CASE WHEN i.is_unique = 1 AND i.is_disabled = 0 AND i.is_hypothetical = 0{unfiltered_predicate} THEN 1 ELSE 0 END AS bit) AS is_unique, i.is_primary_key, i.type_desc, \
+         {filter_definition}, ep.value AS index_comment, i.object_id, OBJECT_NAME(i.object_id) AS TABLE_NAME \
+         FROM sys.indexes i \
+         JOIN sys.objects o ON o.object_id = i.object_id \
+         JOIN sys.schemas s ON s.schema_id = o.schema_id \
+         LEFT JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+         LEFT JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+         OUTER APPLY (SELECT CAST(ep.value AS NVARCHAR(MAX)) AS value FROM sys.extended_properties ep WHERE ep.major_id = i.object_id AND ep.minor_id = i.index_id AND ep.name = N'MS_Description' AND ep.class = 7) ep \
+         WHERE {schema_filter} AND o.name IN ({tables}) AND o.type IN ('U','V') AND i.name IS NOT NULL \
+         ORDER BY o.name, i.object_id, i.name, i.index_id, ic.is_included_column, ic.key_ordinal, ic.index_column_id",
+        unfiltered_predicate = unfiltered_predicate,
+        filter_definition = filter_definition,
+        schema_filter = schema_filter,
+        tables = sqlserver_batch_table_name_literals(tables),
+    )
+}
+
+pub async fn list_foreign_keys_for_tables(
+    client: &mut SqlServerClient,
+    schema: &str,
+    tables: &[String],
+) -> Result<std::collections::HashMap<String, Vec<ForeignKeyInfo>>, String> {
+    let mut result: std::collections::HashMap<String, Vec<ForeignKeyInfo>> =
+        tables.iter().map(|name| (name.clone(), Vec::new())).collect();
+    for chunk in sqlserver_batch_metadata_chunks(tables) {
+        let sql = sqlserver_foreign_keys_sql_for_tables(schema, chunk);
+        let stream = client.query(&*sql, &[]).await.map_err(|e| e.to_string())?;
+        let rows = stream.into_first_result().await.map_err(|e| e.to_string())?;
+        for row in &rows {
+            let Some(table_name) = row.get::<&str, _>(7).map(str::to_string) else { continue };
+            let Some(key) = sqlserver_batch_table_key(&result, &table_name) else { continue };
+            if let Some(bucket) = result.get_mut(&key) {
+                bucket.push(sqlserver_foreign_key_info_from_row(row));
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Batched variant of [`sqlserver_foreign_keys_sql`]: the per-table
+/// `fk.parent_object_id = OBJECT_ID(...)` predicate becomes a join through the
+/// parent table and its schema, and the table name rides along as index 7.
+fn sqlserver_foreign_keys_sql_for_tables(schema: &str, tables: &[String]) -> String {
+    let schema_filter = sqlserver_schema_name_predicate(schema, "ps.name");
+    format!(
+        "SELECT fk.name, c.name, SCHEMA_NAME(rt.schema_id), rt.name, rc.name, \
+         fk.delete_referential_action, fk.update_referential_action, pt.name \
+         FROM sys.foreign_keys fk \
+         JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id \
+         JOIN sys.tables pt ON fk.parent_object_id = pt.object_id \
+         JOIN sys.schemas ps ON ps.schema_id = pt.schema_id \
+         JOIN sys.columns c ON fkc.parent_object_id = c.object_id AND fkc.parent_column_id = c.column_id \
+         JOIN sys.tables rt ON fkc.referenced_object_id = rt.object_id \
+         JOIN sys.columns rc ON fkc.referenced_object_id = rc.object_id AND fkc.referenced_column_id = rc.column_id \
+         WHERE {schema_filter} AND pt.name IN ({tables}) \
+         ORDER BY pt.name, fk.name, fkc.constraint_column_id",
+        schema_filter = schema_filter,
+        tables = sqlserver_batch_table_name_literals(tables),
+    )
+}
+
+pub async fn list_triggers_for_tables(
+    client: &mut SqlServerClient,
+    schema: &str,
+    tables: &[String],
+) -> Result<std::collections::HashMap<String, Vec<TriggerInfo>>, String> {
+    let mut result: std::collections::HashMap<String, Vec<TriggerInfo>> =
+        tables.iter().map(|name| (name.clone(), Vec::new())).collect();
+    for chunk in sqlserver_batch_metadata_chunks(tables) {
+        let sql = sqlserver_triggers_sql_for_tables(schema, chunk);
+        let stream = client.query(&*sql, &[]).await.map_err(|e| e.to_string())?;
+        let rows = stream.into_first_result().await.map_err(|e| e.to_string())?;
+        for row in &rows {
+            let Some(table_name) = row.get::<&str, _>(5).map(str::to_string) else { continue };
+            let Some(key) = sqlserver_batch_table_key(&result, &table_name) else { continue };
+            if let Some(bucket) = result.get_mut(&key) {
+                bucket.push(sqlserver_trigger_info_from_row(row));
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Batched variant of [`sqlserver_triggers_sql`]: the per-table
+/// `t.parent_id = OBJECT_ID(...)` predicate becomes a join through the parent
+/// table or view and its schema, with the parent name at index 5.
+fn sqlserver_triggers_sql_for_tables(schema: &str, tables: &[String]) -> String {
+    let schema_filter = sqlserver_schema_name_predicate(schema, "ps.name");
+    format!(
+        "SELECT t.name, \
+         STUFF((SELECT ', ' + te2.type_desc \
+                FROM sys.trigger_events te2 \
+                WHERE te2.object_id = t.object_id \
+                ORDER BY te2.type_desc \
+                FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, ''), \
+         CASE WHEN t.is_instead_of_trigger = 1 THEN 'INSTEAD OF' ELSE 'AFTER' END, \
+         OBJECT_DEFINITION(t.object_id), \
+         CASE WHEN t.is_disabled = 1 THEN CAST(0 AS bit) ELSE CAST(1 AS bit) END, \
+         pt.name \
+         FROM sys.triggers t \
+         JOIN sys.objects pt ON t.parent_id = pt.object_id \
+         JOIN sys.schemas ps ON ps.schema_id = pt.schema_id \
+         WHERE {schema_filter} AND pt.name IN ({tables}) AND pt.type IN ('U','V') \
+         ORDER BY pt.name, t.name",
+        schema_filter = schema_filter,
+        tables = sqlserver_batch_table_name_literals(tables),
+    )
+}
+
+fn sqlserver_index_info_from_rows(group: &[Row]) -> IndexInfo {
+    let row = &group[0];
+    let (columns, key_directions, included_columns) = sqlserver_index_columns(group.iter().filter_map(|row| {
+        Some((
+            row.get::<&str, _>("column_name")?,
+            row.get::<bool, _>("is_included_column").unwrap_or(false),
+            row.get::<bool, _>("is_descending_key").unwrap_or(false),
+        ))
+    }));
+    IndexInfo {
+        owner: None,
+        key_directions,
+        visibility: None,
+        key_metadata_complete: false,
+        name: row.get::<&str, _>("name").unwrap_or("").to_string(),
+        columns,
+        is_unique: row.get::<bool, _>("is_unique").unwrap_or(false),
+        is_primary: row.get::<bool, _>("is_primary_key").unwrap_or(false),
+        filter: row.get::<&str, _>("filter_definition").map(str::to_string),
+        index_type: row.get::<&str, _>("type_desc").map(str::to_string),
+        included_columns,
+        comment: row.get::<&str, _>("index_comment").filter(|s| !s.is_empty()).map(str::to_string),
+        key_is_expression: Vec::new(),
+        column_opclasses: vec![],
+        key_options: Vec::new(),
+        constraint_backed: false,
+    }
+}
+
+fn sqlserver_foreign_key_info_from_row(row: &Row) -> ForeignKeyInfo {
+    ForeignKeyInfo {
+        name: row.get::<&str, _>(0).unwrap_or("").to_string(),
+        column: row.get::<&str, _>(1).unwrap_or("").to_string(),
+        ref_schema: Some(row.get::<&str, _>(2).unwrap_or("").to_string()),
+        ref_table: row.get::<&str, _>(3).unwrap_or("").to_string(),
+        ref_column: row.get::<&str, _>(4).unwrap_or("").to_string(),
+        on_update: sqlserver_referential_action_from_row(row, 6),
+        on_delete: sqlserver_referential_action_from_row(row, 5),
+    }
+}
+
+fn sqlserver_trigger_info_from_row(row: &Row) -> TriggerInfo {
+    TriggerInfo {
+        name: row.get::<&str, _>(0).unwrap_or("").to_string(),
+        event: row.get::<&str, _>(1).unwrap_or("").to_string(),
+        timing: row.get::<&str, _>(2).unwrap_or("AFTER").to_string(),
+        level: None,
+        condition: None,
+        language: None,
+        enabled: row.get::<bool, _>(4),
+        valid: None,
+        comment: None,
+        created_at: None,
+        oracle_metadata: None,
+        statement: row.get::<&str, _>(3).map(str::to_string),
+    }
 }
 
 pub async fn list_constraints(
@@ -3630,7 +4616,35 @@ pub async fn execute_query_with_max_rows(
     sql: &str,
     max_rows: Option<usize>,
 ) -> Result<QueryResult, String> {
-    execute_query_with_max_rows_inner(client, sql, max_rows, None).await
+    execute_query_with_max_rows_inner(client, sql, max_rows, None, false).await
+}
+
+/// Like [`execute_query_with_max_rows`], but stops reading the TDS stream as
+/// soon as the row limit is reached instead of draining the whole result set.
+///
+/// Draining costs roughly 10-15us per discarded row on the client side, so a
+/// query that returns a few hundred thousand rows keeps DBX busy for seconds
+/// while the grid only ever shows `max_rows` rows. When this stops early the
+/// connection is left with unread tokens: the driver sends a best-effort TDS
+/// ATTENTION and marks the client as abandoned, and the caller must discard
+/// that pooled connection ([`SqlServerClient::take_abandoned_after_row_limit`]).
+/// Stored procedures, writes and scripts always drain to completion so their
+/// side effects are not canceled by a display row limit.
+pub async fn execute_query_with_max_rows_stopping(
+    client: &mut SqlServerClient,
+    sql: &str,
+    max_rows: Option<usize>,
+) -> Result<QueryResult, String> {
+    execute_query_with_max_rows_inner(client, sql, max_rows, None, sqlserver_can_stop_at_row_limit(sql)).await
+}
+
+async fn abandon_sqlserver_result_stream(client: &mut SqlServerClient) {
+    // ATTENTION is best effort: the connection is discarded either way, so a
+    // missing feature flag or a write error must never fail the query.
+    if let Err(error) = client.send_attention().await {
+        log::debug!("SQL Server ATTENTION after row-limit stop failed: {error}");
+    }
+    client.mark_abandoned_after_row_limit();
 }
 
 /// Progress-aware variant of [`execute_query_with_max_rows`] for long transfers.
@@ -3654,14 +4668,14 @@ pub async fn execute_query_with_max_rows_progress(
         return crate::execution::wait_for_query_opt(
             None,
             timeout,
-            execute_query_with_max_rows_inner(client, sql, max_rows, None),
+            execute_query_with_max_rows_inner(client, sql, max_rows, None, false),
         )
         .await;
     }
     let timeout_error = format!("Query timed out after {} seconds", timeout.map_or(0, |timeout| timeout.as_secs()));
     let clock_for_query = progress_clock.clone();
     crate::execution::await_stream_with_progress_timeout(
-        execute_query_with_max_rows_inner(client, sql, max_rows, Some(&clock_for_query)),
+        execute_query_with_max_rows_inner(client, sql, max_rows, Some(&clock_for_query), false),
         timeout,
         progress_clock,
         None,
@@ -3675,6 +4689,7 @@ async fn execute_query_with_max_rows_inner(
     sql: &str,
     max_rows: Option<usize>,
     progress_clock: Option<&crate::execution::StreamProgressClock>,
+    stop_at_row_limit: bool,
 ) -> Result<QueryResult, String> {
     let start = Instant::now();
     let result_offset = crate::query_result_sql::sqlserver_result_offset(sql);
@@ -3690,7 +4705,7 @@ async fn execute_query_with_max_rows_inner(
         };
         let (result, messages) = capture_sqlserver_messages(async {
             let stream = sqlserver_driver_result(client.query(query.sql.as_str(), &[])).await?;
-            sqlserver_driver_result(collect_first_result_limited(
+            let (result, stopped_early) = sqlserver_driver_result(collect_first_result_limited(
                 stream,
                 start,
                 max_rows,
@@ -3698,11 +4713,17 @@ async fn execute_query_with_max_rows_inner(
                 sql,
                 &query,
                 progress_clock,
+                stop_at_row_limit,
             ))
-            .await
+            .await?;
+            Ok::<_, String>((result, stopped_early))
         })
         .await;
-        let mut result = query_result_with_server_messages(result?, messages);
+        let (result, stopped_early) = result?;
+        if stopped_early {
+            abandon_sqlserver_result_stream(client).await;
+        }
+        let mut result = query_result_with_server_messages(result, messages);
         strip_dbx_sqlserver_row_number_column(&mut result, sql);
         Ok(result)
     } else if !sqlserver_batch_can_use_execute(sql) {
@@ -3714,8 +4735,10 @@ async fn execute_query_with_max_rows_inner(
             QueryResult {
                 columns: vec![],
                 column_types: Vec::new(),
+                deferred_large_value_cells: Vec::new(),
                 column_sortables: vec![],
                 spatial_columns: vec![],
+                raw_key_cells: Vec::new(),
                 spatial_values: vec![],
                 rows: vec![],
                 affected_rows: result.rows_affected().iter().sum::<u64>(),
@@ -3752,6 +4775,26 @@ pub async fn execute_batch_with_max_rows_metadata(
     sql: &str,
     max_rows: Option<usize>,
 ) -> Result<Vec<SqlServerBatchResult>, String> {
+    execute_batch_with_max_rows_metadata_inner(client, sql, max_rows, false).await
+}
+
+/// Row-limited batch execution that abandons the result stream once the limit
+/// is reached. Only single-result sets can stop early: a real multi-statement
+/// batch keeps draining so later statements still produce their results.
+pub async fn execute_batch_with_max_rows_metadata_stopping(
+    client: &mut SqlServerClient,
+    sql: &str,
+    max_rows: Option<usize>,
+) -> Result<Vec<SqlServerBatchResult>, String> {
+    execute_batch_with_max_rows_metadata_inner(client, sql, max_rows, sqlserver_can_stop_at_row_limit(sql)).await
+}
+
+async fn execute_batch_with_max_rows_metadata_inner(
+    client: &mut SqlServerClient,
+    sql: &str,
+    max_rows: Option<usize>,
+    stop_at_row_limit: bool,
+) -> Result<Vec<SqlServerBatchResult>, String> {
     let start = Instant::now();
     let result_offset = crate::query_result_sql::sqlserver_result_offset(sql);
     if sqlserver_batch_can_use_execute(sql) {
@@ -3761,8 +4804,10 @@ pub async fn execute_batch_with_max_rows_metadata(
             QueryResult {
                 columns: vec![],
                 column_types: Vec::new(),
+                deferred_large_value_cells: Vec::new(),
                 column_sortables: vec![],
                 spatial_columns: vec![],
+                raw_key_cells: Vec::new(),
                 spatial_values: vec![],
                 rows: vec![],
                 affected_rows: result.rows_affected().iter().sum::<u64>(),
@@ -3784,7 +4829,7 @@ pub async fn execute_batch_with_max_rows_metadata(
             Ok(Some(query)) => {
                 let (result, messages) = capture_sqlserver_messages(async {
                     let stream = sqlserver_driver_result(client.query(query.sql.as_str(), &[])).await?;
-                    sqlserver_driver_result(collect_first_result_limited(
+                    let (result, stopped_early) = sqlserver_driver_result(collect_first_result_limited(
                         stream,
                         start,
                         max_rows,
@@ -3792,15 +4837,19 @@ pub async fn execute_batch_with_max_rows_metadata(
                         sql,
                         &query,
                         None,
+                        stop_at_row_limit,
                     ))
-                    .await
+                    .await?;
+                    Ok::<_, String>((result, stopped_early))
                 })
                 .await;
-                return result.map(|result| {
-                    let mut result = query_result_with_server_messages_metadata(result, messages);
-                    strip_dbx_sqlserver_row_number_column(&mut result.result, sql);
-                    vec![result]
-                });
+                let (result, stopped_early) = result?;
+                if stopped_early {
+                    abandon_sqlserver_result_stream(client).await;
+                }
+                let mut result = query_result_with_server_messages_metadata(result, messages);
+                strip_dbx_sqlserver_row_number_column(&mut result.result, sql);
+                return Ok(vec![result]);
             }
             Err(error) if is_blocking_sqlserver_unsafe_probe_error(&error) => return Err(error),
             Ok(None) | Err(_) => {}
@@ -3857,8 +4906,10 @@ pub async fn execute_simple_batch_with_max_rows_metadata(
             result: QueryResult {
                 columns: vec![],
                 column_types: Vec::new(),
+                deferred_large_value_cells: Vec::new(),
                 column_sortables: vec![],
                 spatial_columns: vec![],
+                raw_key_cells: Vec::new(),
                 spatial_values: vec![],
                 rows: vec![],
                 affected_rows: 0,
@@ -3888,8 +4939,18 @@ async fn execute_simple_batch_first_result_with_max_rows(
     let (result, messages) = capture_sqlserver_messages(async {
         let stream = sqlserver_driver_result(client.simple_query(sql)).await?;
         let query = SqlServerUnsafeTypeQuery::plain(sql);
-        sqlserver_driver_result(collect_first_result_limited(stream, start, max_rows, result_offset, sql, &query, None))
-            .await
+        sqlserver_driver_result(collect_first_result_limited(
+            stream,
+            start,
+            max_rows,
+            result_offset,
+            sql,
+            &query,
+            None,
+            false,
+        ))
+        .await
+        .map(|(result, _)| result)
     })
     .await;
     let mut result = query_result_with_server_messages(result?, messages);
@@ -3979,7 +5040,112 @@ fn sqlserver_balanced_transaction_batch_can_use_execute(sql: &str) -> bool {
     saw_begin && saw_commit && transaction_depth == 0
 }
 
+/// Leading keywords of T-SQL statements that are not procedure calls. A name missing
+/// here only costs the simple-query path, so the list does not need to be exhaustive.
+const SQLSERVER_NON_PROCEDURE_LEADING_KEYWORDS: &[&str] = &[
+    "ADD",
+    "ALTER",
+    "BACKUP",
+    "BEGIN",
+    "BREAK",
+    "BULK",
+    "CHECKPOINT",
+    "CLOSE",
+    "COMMIT",
+    "CONTINUE",
+    "CREATE",
+    "DBCC",
+    "DEALLOCATE",
+    "DECLARE",
+    "DELETE",
+    "DENY",
+    "DISABLE",
+    "DROP",
+    "ELSE",
+    "ENABLE",
+    "END",
+    "EXEC",
+    "EXECUTE",
+    "FETCH",
+    "GOTO",
+    "GRANT",
+    "IF",
+    "INSERT",
+    "KILL",
+    "MERGE",
+    "OPEN",
+    "PRINT",
+    "RAISERROR",
+    "RECONFIGURE",
+    "RESTORE",
+    "RETURN",
+    "REVERT",
+    "REVOKE",
+    "ROLLBACK",
+    "SAVE",
+    "SELECT",
+    "SET",
+    "SHUTDOWN",
+    "TABLE",
+    "THROW",
+    "TRUNCATE",
+    "UPDATE",
+    "USE",
+    "WAITFOR",
+    "WHILE",
+    "WITH",
+];
+
+fn skip_sqlserver_leading_trivia(sql: &str) -> &str {
+    let mut rest = sql.trim_start();
+    loop {
+        if rest.starts_with("--") {
+            rest = rest.split_once('\n').map_or("", |(_, tail)| tail).trim_start();
+        } else if rest.starts_with("/*") {
+            let mut comment_depth = 0usize;
+            let mut index = 0;
+            while index < rest.len() {
+                if rest[index..].starts_with("/*") {
+                    comment_depth += 1;
+                    index += 2;
+                } else if rest[index..].starts_with("*/") {
+                    comment_depth -= 1;
+                    index += 2;
+                    if comment_depth == 0 {
+                        break;
+                    }
+                } else {
+                    index += next_char(rest, index).len_utf8();
+                }
+            }
+            rest = rest[index..].trim_start();
+        } else {
+            return rest;
+        }
+    }
+}
+
+/// SQL Server runs a batch's first statement as a procedure call when it starts with a
+/// name instead of a keyword, so `dbo.list_users` behaves like `EXEC dbo.list_users`.
+fn sqlserver_batch_starts_with_implicit_procedure_call(sql: &str) -> bool {
+    let statements = crate::sql::split_sql_statements(sql);
+    let Some(first_statement) = statements.first() else {
+        return false;
+    };
+    let statement = skip_sqlserver_leading_trivia(first_statement);
+    // The token scan skips delimited identifiers, so `[dbo].[update]` must be recognized here.
+    if statement.starts_with(['[', '"']) {
+        return true;
+    }
+    top_level_sqlserver_tokens(statement).first().is_some_and(|token| {
+        token.start == 0 && !SQLSERVER_NON_PROCEDURE_LEADING_KEYWORDS.contains(&token.text.as_str())
+    })
+}
+
 fn sqlserver_batch_may_return_result_set(sql: &str) -> bool {
+    if sqlserver_batch_starts_with_implicit_procedure_call(sql) {
+        return true;
+    }
     crate::sql::split_sql_statements(sql).iter().any(|statement| {
         let tokens = top_level_sqlserver_tokens(statement);
         let starts_with_dml = starts_with_executable_sql_keyword(statement, &["INSERT", "UPDATE", "DELETE", "MERGE"]);
@@ -4228,6 +5394,71 @@ fn first_sql_tokens(sql: &str, limit: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn init_script_splits_go_batches_and_keeps_module_batches() {
+        assert_eq!(
+            super::sqlserver_init_script_batches("SET ARITHABORT ON;\nSET ANSI_NULLS ON;"),
+            vec!["SET ARITHABORT ON;\nSET ANSI_NULLS ON;".to_string()]
+        );
+        let script = "CREATE PROCEDURE dbo.p AS\nBEGIN\n SELECT 1;\n SELECT 2;\nEND\nGO\nSET ARITHABORT ON";
+        let batches = super::sqlserver_init_script_batches(script);
+        assert_eq!(batches.len(), 2, "{batches:?}");
+        assert!(batches[0].starts_with("CREATE PROCEDURE dbo.p"));
+        assert_eq!(batches[1], "SET ARITHABORT ON");
+    }
+
+    #[test]
+    fn session_options_cover_the_1934_set_and_run_before_the_user_script() {
+        let script = super::sqlserver_session_init_script(None);
+        for option in [
+            "SET ANSI_NULLS ON;",
+            "SET ANSI_PADDING ON;",
+            "SET ANSI_WARNINGS ON;",
+            "SET ARITHABORT ON;",
+            "SET CONCAT_NULL_YIELDS_NULL ON;",
+            "SET QUOTED_IDENTIFIER ON;",
+            "SET NUMERIC_ROUNDABORT OFF;",
+        ] {
+            assert!(script.contains(option), "missing {option} in {script}");
+        }
+
+        // The user script runs last so an explicit override still wins.
+        let merged = super::sqlserver_session_init_script(Some("SET ARITHABORT OFF;"));
+        assert!(merged.ends_with("SET ARITHABORT OFF;"), "{merged}");
+        assert!(merged.starts_with("SET ANSI_NULLS ON;"), "{merged}");
+        assert_eq!(super::sqlserver_session_init_script(Some("   ")), script);
+    }
+
+    #[test]
+    fn init_script_skips_blank_and_comment_only_input() {
+        let batches = super::sqlserver_init_script_batches("-- session options\n;\n\n");
+        assert!(batches.iter().all(|batch| !batch.trim().is_empty()), "{batches:?}");
+        assert!(super::sqlserver_init_script_batches("   \n\t").is_empty());
+    }
+
+    #[test]
+    fn row_limit_stopping_only_accepts_single_read_queries() {
+        for sql in [
+            "SELECT * FROM dbo.items",
+            "SELECT DISTINCT id FROM dbo.items ORDER BY id;",
+            "WITH items AS (SELECT 1 AS id) SELECT id FROM items;",
+        ] {
+            assert!(super::sqlserver_can_stop_at_row_limit(sql), "{sql}");
+        }
+        for sql in [
+            "EXEC dbo.read_then_update;",
+            "EXECUTE dbo.read_then_update;",
+            "UPDATE dbo.items SET value = 1 OUTPUT inserted.id;",
+            "SELECT * INTO dbo.copy FROM dbo.items;",
+            "SELECT * FROM dbo.items; UPDATE dbo.items SET value = 1;",
+            "SELECT * FROM dbo.items\nUPDATE dbo.items SET value = 1",
+            "SELECT * FROM dbo.items\nSELECT 2",
+            "WITH items AS (SELECT 1 AS id) DELETE FROM dbo.items OUTPUT deleted.id;",
+        ] {
+            assert!(!super::sqlserver_can_stop_at_row_limit(sql), "{sql}");
+        }
+    }
+
+    #[test]
     fn manual_transaction_status_keeps_legacy_and_modern_safety_explicit() {
         use super::{uses_legacy_transaction_status as legacy, ManualTransactionStatus as Status};
         assert!(legacy(Some(8)));
@@ -4303,19 +5534,23 @@ mod tests {
         push_sqlserver_ordered_events, query_result_with_server_messages, query_result_with_server_messages_metadata,
         requires_simple_query_batch, restore_sqlserver_blank_column_names, restore_sqlserver_legacy_probe_output_names,
         restore_sqlserver_spatial_column_types, restore_sqlserver_unsafe_column_types, server_messages_query_result,
-        sqlserver_batch_can_use_execute, sqlserver_bulk_token_row, sqlserver_cell_to_json, sqlserver_columns_sql,
+        sqlserver_batch_can_use_execute, sqlserver_batch_metadata_chunks, sqlserver_batch_table_key,
+        sqlserver_bulk_token_row, sqlserver_cell_to_json, sqlserver_columns_sql, sqlserver_columns_sql_for_tables,
         sqlserver_completion_assistant_sql, sqlserver_computed_column_clause, sqlserver_constraints_sql,
         sqlserver_dml_output_returns_rows, sqlserver_done_trace_event, sqlserver_filter_definition_error,
-        sqlserver_foreign_keys_sql, sqlserver_hidden_schema_names, sqlserver_indexes_sql, sqlserver_legacy_indexes_sql,
-        sqlserver_legacy_probe, sqlserver_legacy_probe_with_nonce, sqlserver_legacy_wildcard_metadata_query,
-        sqlserver_list_objects_sql, sqlserver_list_schemas_sql, sqlserver_list_tables_sql, sqlserver_narrow_i32,
-        sqlserver_probe_explicit_alias, sqlserver_query_messages, sqlserver_query_transport_for_engine_edition,
-        sqlserver_query_transport_for_request, sqlserver_referential_action, sqlserver_schema_name_predicate,
-        sqlserver_spatial_marker, sqlserver_split_name_list, sqlserver_supports_session_database_switch,
+        sqlserver_foreign_keys_sql, sqlserver_foreign_keys_sql_for_tables, sqlserver_hidden_schema_names,
+        sqlserver_indexes_sql, sqlserver_indexes_sql_for_tables, sqlserver_legacy_indexes_sql,
+        sqlserver_legacy_indexes_sql_for_tables, sqlserver_legacy_probe, sqlserver_legacy_probe_with_nonce,
+        sqlserver_legacy_wildcard_metadata_query, sqlserver_list_objects_sql, sqlserver_list_schemas_sql,
+        sqlserver_list_tables_sql, sqlserver_narrow_i32, sqlserver_probe_explicit_alias, sqlserver_query_messages,
+        sqlserver_query_transport_for_engine_edition, sqlserver_query_transport_for_request,
+        sqlserver_referential_action, sqlserver_schema_name_predicate, sqlserver_spatial_marker,
+        sqlserver_split_name_list, sqlserver_supports_session_database_switch, sqlserver_synonym_target_sql,
         sqlserver_table_comment_sql, sqlserver_table_objects_sql, sqlserver_temporal_metadata_sql,
-        sqlserver_triggers_sql, sqlserver_visible_object_predicate, strip_dbx_sqlserver_row_number_column,
-        SqlServerDescribedColumn, SqlServerProbeOutputNameOverride, SqlServerQueryTransport, SqlServerRestoredColumn,
-        SqlServerResultSet, SqlServerSpatialColumn, SqlServerTdsEvent, SQLSERVER_COMPLETION_CONTEXT_SQL,
+        sqlserver_triggers_sql, sqlserver_triggers_sql_for_tables, sqlserver_visible_object_predicate,
+        strip_dbx_sqlserver_row_number_column, SqlServerDescribedColumn, SqlServerProbeOutputNameOverride,
+        SqlServerQueryTransport, SqlServerRestoredColumn, SqlServerResultSet, SqlServerSpatialColumn,
+        SqlServerTdsEvent, SQLSERVER_BATCH_METADATA_TABLES_PER_QUERY, SQLSERVER_COMPLETION_CONTEXT_SQL,
         SQLSERVER_RESULT_TYPE_PROBE_SQL,
     };
     use crate::types::{
@@ -4323,8 +5558,9 @@ mod tests {
         SpatialColumn,
     };
     use chrono::NaiveDate;
+    use std::time::Duration;
     use std::{borrow::Cow, time::Instant};
-    use tiberius::{Column, ColumnData, ColumnType, IntoSql};
+    use tiberius::{AuthMethod, Column, ColumnData, ColumnType, IntoSql};
 
     #[test]
     fn sqlserver_query_transport_detects_synapse_engine_editions() {
@@ -4447,8 +5683,10 @@ mod tests {
         let empty = QueryResult {
             columns: vec![],
             column_types: vec![],
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![],
             spatial_columns: vec![],
+            raw_key_cells: Vec::new(),
             spatial_values: vec![],
             rows: vec![],
             affected_rows: 0,
@@ -4473,8 +5711,10 @@ mod tests {
             QueryResult {
                 columns: vec![],
                 column_types: vec![],
+                deferred_large_value_cells: Vec::new(),
                 column_sortables: vec![],
                 spatial_columns: vec![],
+                raw_key_cells: Vec::new(),
                 spatial_values: vec![],
                 rows: vec![],
                 affected_rows: 0,
@@ -4494,8 +5734,10 @@ mod tests {
         let select = QueryResult {
             columns: vec!["id".to_string()],
             column_types: vec!["int".to_string()],
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![],
             spatial_columns: vec![],
+            raw_key_cells: Vec::new(),
             spatial_values: vec![],
             rows: vec![vec![serde_json::json!(1)]],
             affected_rows: 0,
@@ -4738,12 +5980,108 @@ mod tests {
     }
 
     #[test]
+    fn sqlserver_endpoint_strips_tcp_prefix() {
+        assert_eq!(
+            super::sqlserver_endpoint(r"tcp:192.168.1.10\SQL2022"),
+            super::SqlServerEndpoint { host: "192.168.1.10", instance_name: Some("SQL2022") }
+        );
+        assert_eq!(
+            super::sqlserver_endpoint("tcp:db.example.com"),
+            super::SqlServerEndpoint { host: "db.example.com", instance_name: None }
+        );
+    }
+
+    #[test]
     fn sqlserver_named_instance_resolution_yields_to_explicit_port() {
         let endpoint = super::sqlserver_endpoint(r"db.example.com\SQLEXPRESS");
         assert!(super::sqlserver_uses_named_instance_resolution(&endpoint, 0, false));
         assert!(super::sqlserver_uses_named_instance_resolution(&endpoint, 1433, false));
         assert!(!super::sqlserver_uses_named_instance_resolution(&endpoint, 1433, true));
         assert!(!super::sqlserver_uses_named_instance_resolution(&endpoint, 40030, false));
+    }
+
+    #[test]
+    fn sqlserver_host_with_url_instance_appends_instance_from_url_params() {
+        use std::borrow::Cow;
+
+        let host = "db.example.com";
+        assert_eq!(
+            super::sqlserver_host_with_url_instance(host, 0, false, Some("instanceName=SQLEXPRESS")),
+            Ok(Cow::Owned(r"db.example.com\SQLEXPRESS".to_string()))
+        );
+        // Semicolon-separated and case-insensitive keys, percent-encoded value.
+        assert_eq!(
+            super::sqlserver_host_with_url_instance(host, 1433, false, Some(";InstanceName=SQL%45XPR%45SS")),
+            Ok(Cow::Owned(r"db.example.com\SQLEXPRESS".to_string()))
+        );
+        // Braced values keep whitespace and separators literally.
+        assert_eq!(
+            super::sqlserver_host_with_url_instance(host, 0, false, Some("instanceName={SQL EXPR}")),
+            Ok(Cow::Owned(r"db.example.com\SQL EXPR".to_string()))
+        );
+        // Duplicate keys: the last occurrence wins.
+        assert_eq!(
+            super::sqlserver_host_with_url_instance(host, 0, false, Some("instanceName=OLD;instanceName=NEW")),
+            Ok(Cow::Owned(r"db.example.com\NEW".to_string()))
+        );
+        // No instanceName property leaves the host untouched.
+        assert_eq!(
+            super::sqlserver_host_with_url_instance(host, 0, false, Some("encrypt=true;applicationName=dbx")),
+            Ok(Cow::Borrowed(host))
+        );
+        // Empty instanceName is treated as absent.
+        assert_eq!(
+            super::sqlserver_host_with_url_instance(host, 0, false, Some("instanceName=")),
+            Ok(Cow::Borrowed(host))
+        );
+        // Explicit port, non-default port, inline instance, or missing params all skip URL lookup.
+        assert_eq!(
+            super::sqlserver_host_with_url_instance(host, 1433, true, Some("instanceName=SQLEXPRESS")),
+            Ok(Cow::Borrowed(host))
+        );
+        assert_eq!(
+            super::sqlserver_host_with_url_instance(host, 40030, false, Some("instanceName=SQLEXPRESS")),
+            Ok(Cow::Borrowed(host))
+        );
+        assert_eq!(
+            super::sqlserver_host_with_url_instance(
+                r"db.example.com\INLINE",
+                0,
+                false,
+                Some("instanceName=SQLEXPRESS")
+            ),
+            Ok(Cow::Borrowed(r"db.example.com\INLINE"))
+        );
+        assert_eq!(super::sqlserver_host_with_url_instance(host, 0, false, None), Ok(Cow::Borrowed(host)));
+    }
+
+    #[test]
+    fn sqlserver_host_with_url_instance_validates_parsed_names() {
+        let host = "db.example.com";
+        // Host-embedded ports keep the host as-is instead of using the URL instance.
+        assert_eq!(
+            super::sqlserver_host_with_url_instance("db.example.com,1433", 0, false, Some("instanceName=SQLEXPRESS")),
+            Ok(Cow::Borrowed("db.example.com,1433"))
+        );
+        // Names carrying host/port separators are rejected.
+        assert_eq!(
+            super::sqlserver_host_with_url_instance(host, 0, false, Some(r"instanceName=BAD\NAME")),
+            Err("Invalid SQL Server instanceName URL parameter".to_string())
+        );
+        assert_eq!(
+            super::sqlserver_host_with_url_instance(host, 0, false, Some("instanceName=BAD:NAME")),
+            Err("Invalid SQL Server instanceName URL parameter".to_string())
+        );
+        // Control characters are rejected.
+        assert_eq!(
+            super::sqlserver_host_with_url_instance(host, 0, false, Some("instanceName=BAD\u{0007}NAME")),
+            Err("Invalid SQL Server instanceName URL parameter".to_string())
+        );
+        // Undecodable percent sequences are rejected.
+        assert_eq!(
+            super::sqlserver_host_with_url_instance(host, 0, false, Some("instanceName=%FF%FE")),
+            Err("Invalid SQL Server instanceName URL parameter".to_string())
+        );
     }
 
     #[test]
@@ -4763,6 +6101,264 @@ mod tests {
         assert!(super::sqlserver_native_encryption_disabled(Some("?sqlserverEncryption=false&applicationName=dbx")));
         assert!(super::sqlserver_native_encryption_disabled(Some("applicationName=dbx;encrypt=false")));
         assert!(super::sqlserver_native_encryption_disabled(Some("?Encrypt=0&applicationName=dbx")));
+    }
+
+    #[test]
+    fn sqlserver_certificate_verification_is_opt_in() {
+        use super::{sqlserver_certificate_verification, SqlServerCertificateVerification};
+
+        assert_eq!(sqlserver_certificate_verification(None), Ok(None));
+        assert_eq!(sqlserver_certificate_verification(Some("encrypt=true")), Ok(None));
+        assert_eq!(sqlserver_certificate_verification(Some("trustServerCertificate=true")), Ok(None));
+        assert_eq!(
+            sqlserver_certificate_verification(Some("encrypt=true;trustServerCertificate=false")),
+            Ok(Some(SqlServerCertificateVerification { ca_file: None, host_name: None }))
+        );
+        // Desktop paths may contain spaces or separators: percent-encoded and brace-quoted values both work.
+        assert_eq!(
+            sqlserver_certificate_verification(Some(
+                "TrustServerCertificate=no&sslrootcert=C%3A%5Ccerts%5Cmy%20ca.pem&hostNameInCertificate=db.example.com"
+            )),
+            Ok(Some(SqlServerCertificateVerification {
+                ca_file: Some(r"C:\certs\my ca.pem".into()),
+                host_name: Some("db.example.com".into()),
+            }))
+        );
+        assert_eq!(
+            sqlserver_certificate_verification(Some("trustServerCertificate=false;sslrootcert={/certs/a;b.crt}")),
+            Ok(Some(SqlServerCertificateVerification { ca_file: Some("/certs/a;b.crt".into()), host_name: None }))
+        );
+    }
+
+    #[test]
+    fn sqlserver_certificate_verification_rejects_contradictions() {
+        use super::sqlserver_certificate_verification;
+
+        assert!(sqlserver_certificate_verification(Some("trustServerCertificate=maybe")).is_err());
+        assert!(sqlserver_certificate_verification(Some("trustServerCertificate=false;encrypt=false")).is_err());
+        assert!(sqlserver_certificate_verification(Some(
+            "trustServerCertificate=false&hostNameInCertificate=db.example.com%2Fx"
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn sqlserver_verified_connections_do_not_fall_back() {
+        let source = include_str!("sqlserver.rs");
+        // The `connect_with_port_explicit` wrapper only applies session options;
+        // the TLS policy lives in the raw connector below it.
+        let connect = source.split("async fn connect_with_port_explicit_raw(").nth(1).unwrap();
+        let connect = connect.split("const SQLSERVER_LEGACY_TLS_HINT").next().unwrap();
+        let guarded = connect.split("match tls_policy {").nth(1).unwrap();
+        let guarded = guarded.split("if sqlserver_native_encryption_disabled").next().unwrap();
+        assert!(guarded.contains("SqlServerTlsPolicy::RequiredVerified(verification)"));
+        assert!(guarded.contains("Some(&verification)"));
+        assert!(guarded.contains("SqlServerTlsPolicy::RequiredTrustServerCertificate"));
+        assert!(!guarded.contains("try_connect_legacy_sqlserver_encryption"));
+
+        let try_connect = source.split("\nasync fn try_connect(").nth(1).unwrap();
+        let try_connect = try_connect.split("fn row_to_json").next().unwrap();
+        let tcp_host = try_connect.find("let tcp_host =").unwrap();
+        assert!(tcp_host < try_connect.find("config.host(host_name)").unwrap());
+        assert!(try_connect.contains("connect_tcp_cached(&tcp_host, tcp_port, remaining_connect)"));
+    }
+
+    #[test]
+    fn sqlserver_windows_auth_uses_strict_tls_policy_by_default() {
+        use super::{
+            sqlserver_tls_policy, SqlServerAuthenticationMode as Mode, SqlServerCertificateVerification,
+            SqlServerTlsPolicy as Policy,
+        };
+
+        // Windows authentication defaults to TLS + server certificate verification.
+        assert_eq!(
+            sqlserver_tls_policy(Mode::Windows, Some("sqlserverAuth=windows")),
+            Ok(Policy::RequiredVerified(SqlServerCertificateVerification { ca_file: None, host_name: None }))
+        );
+        assert_eq!(
+            sqlserver_tls_policy(
+                Mode::Windows,
+                Some("sqlserverAuth=windows;sslrootcert={C:\\certs\\ca;1.pem};hostNameInCertificate=db.example.local")
+            ),
+            Ok(Policy::RequiredVerified(SqlServerCertificateVerification {
+                ca_file: Some(r"C:\certs\ca;1.pem".into()),
+                host_name: Some("db.example.local".into()),
+            }))
+        );
+        assert_eq!(
+            sqlserver_tls_policy(Mode::Windows, Some("sqlserverAuth=windows;trustServerCertificate=false")),
+            Ok(Policy::RequiredVerified(SqlServerCertificateVerification { ca_file: None, host_name: None }))
+        );
+
+        // Explicit opt-in allows self-signed certificates while still requiring TLS (never LegacyCompatible).
+        assert_eq!(
+            sqlserver_tls_policy(Mode::Windows, Some("sqlserverAuth=windows;trustServerCertificate=true")),
+            Ok(Policy::RequiredTrustServerCertificate)
+        );
+
+        // Disabling encryption or providing invalid TLS parameters is rejected for Windows auth.
+        for params in [
+            "sqlserverAuth=windows;encrypt=false",
+            "sqlserverAuth=windows;sqlserverEncryption=disabled",
+            "sqlserverAuth=windows;trustServerCertificate=true;encrypt=false",
+            "sqlserverAuth=windows;trustServerCertificate=maybe",
+            "sqlserverAuth=windows;hostNameInCertificate=bad/host",
+        ] {
+            assert!(sqlserver_tls_policy(Mode::Windows, Some(params)).is_err(), "expected error for {params}");
+        }
+
+        // SQL username/password authentication keeps existing compatibility behavior.
+        assert_eq!(sqlserver_tls_policy(Mode::SqlServer, None), Ok(Policy::LegacyCompatible));
+        assert_eq!(sqlserver_tls_policy(Mode::SqlServer, Some("encrypt=false")), Ok(Policy::LegacyCompatible));
+        assert_eq!(
+            sqlserver_tls_policy(Mode::SqlServer, Some("trustServerCertificate=true")),
+            Ok(Policy::LegacyCompatible)
+        );
+        assert_eq!(
+            sqlserver_tls_policy(Mode::SqlServer, Some("trustServerCertificate=false")),
+            Ok(Policy::RequiredVerified(SqlServerCertificateVerification { ca_file: None, host_name: None }))
+        );
+    }
+
+    #[test]
+    fn sqlserver_authentication_defaults_to_existing_sql_credentials() {
+        use super::SqlServerAuthenticationMode as Mode;
+        for params in [None, Some(""), Some("applicationName=dbx"), Some("integratedSecurity=true")] {
+            assert_eq!(super::sqlserver_authentication_mode(params).unwrap(), Mode::SqlServer);
+        }
+        assert_eq!(
+            futures::executor::block_on(Mode::SqlServer.auth_method("alice", "secret", Duration::ZERO)).unwrap(),
+            AuthMethod::sql_server("alice", "secret")
+        );
+    }
+
+    #[test]
+    fn sqlserver_authentication_selects_entra_with_strict_tls() {
+        use super::SqlServerAuthenticationMode as Mode;
+        use crate::entra::EntraAuth;
+        assert_eq!(
+            super::sqlserver_authentication_mode(Some("authentication=ActiveDirectoryInteractive")).unwrap(),
+            Mode::Entra(EntraAuth::Interactive)
+        );
+        for mixed in [
+            "sqlserverAuth=windows&authentication=ActiveDirectoryDefault",
+            "sqlserverAuth=sql;authentication=ActiveDirectoryInteractive",
+        ] {
+            assert!(super::sqlserver_authentication_mode(Some(mixed)).unwrap_err().contains("Conflicting"), "{mixed}");
+        }
+        let entra = Some("authentication=ActiveDirectoryDefault");
+        assert!(super::validate_sqlserver_authentication(entra, None).is_ok());
+        assert!(super::validate_sqlserver_authentication(entra, Some(super::SQLSERVER_LEGACY_DRIVER_PROFILE)).is_err());
+        assert!(super::validate_sqlserver_authentication(
+            Some("authentication=ActiveDirectoryDefault&encrypt=false"),
+            None
+        )
+        .unwrap_err()
+        .contains("Microsoft Entra authentication requires TLS"));
+        // The token is a bearer credential, so the server certificate is verified unless trust is opted into.
+        assert!(matches!(
+            super::sqlserver_tls_policy(Mode::Entra(EntraAuth::Default), None),
+            Ok(super::SqlServerTlsPolicy::RequiredVerified(_))
+        ));
+        assert_eq!(
+            super::sqlserver_tls_policy(Mode::Entra(EntraAuth::Interactive), Some("trustServerCertificate=true")),
+            Ok(super::SqlServerTlsPolicy::RequiredTrustServerCertificate)
+        );
+    }
+
+    #[test]
+    fn sqlserver_authentication_accepts_query_and_jdbc_options() {
+        use super::SqlServerAuthenticationMode as Mode;
+        for params in [
+            "sqlserverAuth=windows",
+            "?SQLSERVERAUTH = WiNdOwS &applicationName=dbx",
+            "applicationName=dbx; sqlserverAuth = { windows }",
+            "sqlserverAuth=windows;SQLSERVERAUTH=WINDOWS",
+        ] {
+            assert_eq!(super::sqlserver_authentication_mode(Some(params)).unwrap(), Mode::Windows, "{params}");
+        }
+        assert_eq!(super::sqlserver_authentication_mode(Some("sqlserverAuth=SQL")).unwrap(), Mode::SqlServer);
+    }
+
+    #[test]
+    fn sqlserver_authentication_does_not_read_options_from_braced_values() {
+        use super::SqlServerAuthenticationMode as Mode;
+        for params in [
+            "applicationName={reports;sqlserverAuth=windows}",
+            "?applicationName={reports&sqlserverAuth=windows}&encrypt=false",
+            "applicationName={reports}};sqlserverAuth=windows};sqlserverAuth=sql",
+            "applicationName={报表;sqlserverAuth=windows};sqlserverAuth={sql}",
+        ] {
+            assert_eq!(super::sqlserver_authentication_mode(Some(params)).unwrap(), Mode::SqlServer, "{params}");
+        }
+        assert_eq!(
+            super::sqlserver_authentication_mode(Some(
+                "applicationName={reports;sqlserverAuth=sql};sqlserverAuth=windows"
+            ))
+            .unwrap(),
+            Mode::Windows
+        );
+    }
+
+    #[test]
+    fn sqlserver_authentication_rejects_invalid_or_conflicting_options() {
+        for params in ["sqlserverAuth=", "sqlserverAuth", "sqlserverAuth=kerberos", "sqlserverAuth={sql;windows}"] {
+            let error = super::sqlserver_authentication_mode(Some(params)).unwrap_err();
+            assert!(error.contains("Unsupported SQL Server authentication mode"), "{params}: {error}");
+        }
+        for params in ["sqlserverAuth=sql;sqlserverAuth=windows", "?sqlserverAuth=windows&SQLSERVERAUTH=sql"] {
+            let error = super::sqlserver_authentication_mode(Some(params)).unwrap_err();
+            assert!(error.contains("Conflicting sqlserverAuth"), "{params}: {error}");
+        }
+        assert!(super::sqlserver_authentication_mode(Some("applicationName={reports;sqlserverAuth=windows")).is_err());
+    }
+
+    #[test]
+    fn sqlserver_authentication_validates_driver_and_platform_before_connecting() {
+        use super::SqlServerAuthenticationMode as Mode;
+        for params in [None, Some("sqlserverAuth=sql"), Some("integratedSecurity=true")] {
+            assert!(super::validate_sqlserver_authentication(params, Some("sqlserver-legacy")).is_ok());
+        }
+        let params = Some("sqlserverAuth=windows");
+        let error = super::validate_sqlserver_authentication(params, Some("sqlserver-legacy")).unwrap_err();
+        assert!(error.contains("native SQL Server driver"));
+        #[cfg(windows)]
+        {
+            assert!(super::validate_sqlserver_authentication(params, None).is_ok());
+            assert!(super::validate_sqlserver_authentication(Some("sqlserverAuth=windows;encrypt=false"), None)
+                .unwrap_err()
+                .contains("requires TLS encryption"));
+            assert!(super::validate_sqlserver_authentication(
+                Some("sqlserverAuth=windows;trustServerCertificate=true"),
+                None
+            )
+            .is_ok());
+            assert_eq!(
+                futures::executor::block_on(Mode::Windows.auth_method(
+                    "ignored-user",
+                    "ignored-password",
+                    Duration::ZERO
+                ))
+                .unwrap(),
+                AuthMethod::Integrated
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                super::validate_sqlserver_authentication(params, None).unwrap_err(),
+                super::SQLSERVER_WINDOWS_AUTH_PLATFORM_ERROR
+            );
+            assert_eq!(
+                futures::executor::block_on(Mode::Windows.auth_method(
+                    "ignored-user",
+                    "ignored-password",
+                    Duration::ZERO
+                ))
+                .unwrap_err(),
+                super::SQLSERVER_WINDOWS_AUTH_PLATFORM_ERROR
+            );
+        }
     }
 
     #[test]
@@ -4872,6 +6468,367 @@ mod tests {
         assert!(message.starts_with(encrypted_error));
         assert!(message.contains("This may be caused by an old SQL Server TLS/encryption configuration"));
         assert!(message.contains("Automatic native legacy fallback also failed:"));
+    }
+
+    #[test]
+    fn sqlserver_connect_failure_message_preserves_initial_routing_or_transport_error() {
+        let routed_error =
+            "SQL Server connection on routed address `worker.database.windows.net:1433` failed: connection refused";
+        let fallback_errors = vec![
+            (
+                "login-only encryption",
+                "SQL Server connection failed: An error occured during the attempt of performing I/O: tls handshake eof"
+                    .to_string(),
+            ),
+            (
+                "no-encryption compatibility fallback",
+                "SQL Server connection failed: An error occured during the attempt of performing I/O: tls handshake eof"
+                    .to_string(),
+            ),
+        ];
+
+        let message = super::sqlserver_connect_failure_message(routed_error, &fallback_errors);
+        assert!(message.starts_with(routed_error), "{message}");
+        assert!(message.contains("The SQL Server legacy compatibility fallbacks also failed:"), "{message}");
+        assert!(message.contains("login-only encryption failed:"), "{message}");
+        assert!(message.contains("no-encryption compatibility fallback failed:"), "{message}");
+
+        let redirect_limit_error = "SQL Server routing failed: exceeded maximum routing redirects (2)";
+        let message = super::sqlserver_connect_failure_message(redirect_limit_error, &fallback_errors);
+        assert!(message.starts_with(redirect_limit_error), "{message}");
+        assert!(message.contains("The SQL Server legacy compatibility fallbacks also failed:"), "{message}");
+
+        let skipped_msg = "encryption was disabled by encrypt=false / sqlserverEncryption=disabled";
+        let message = super::sqlserver_connect_failure_message(skipped_msg, &fallback_errors);
+        assert!(!message.contains(skipped_msg), "{message}");
+        assert!(message.starts_with("login-only encryption failed:"), "{message}");
+    }
+
+    fn mock_tds_prelogin_response() -> Vec<u8> {
+        let mut packet = vec![
+            0x12, // PacketType::PreLogin
+            0x01, // PacketStatus::EndOfMessage
+            0x00, 0x20, // Length: 32 bytes (BE)
+            0x00, 0x00, // SPID
+            0x01, // Packet ID
+            0x00, // Window
+        ];
+        packet.extend_from_slice(&[0x00, 0x00, 0x10, 0x00, 0x06]); // token 0 (version), offset 16, len 6
+        packet.extend_from_slice(&[0x01, 0x00, 0x16, 0x00, 0x01]); // token 1 (encryption), offset 22, len 1
+        packet.extend_from_slice(&[0x04, 0x00, 0x17, 0x00, 0x01]); // token 4 (mars), offset 23, len 1
+        packet.push(0xFF); // terminator
+        packet.extend_from_slice(&[0x0F, 0x00, 0x00, 0x00, 0x00, 0x00]); // version 15.0.0
+        packet.push(0x02); // EncryptionLevel::NotSupported
+        packet.push(0x00); // mars: 0
+        packet
+    }
+
+    fn mock_tds_routing_response(host: &str, port: u16) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.push(0xE3); // TokenType::EnvChange
+        let host_utf16: Vec<u16> = host.encode_utf16().collect();
+        let routing_data_len = 1 + 2 + 2 + (host_utf16.len() * 2) as u16;
+        let env_change_payload_len = 1 + 2 + routing_data_len;
+        payload.extend_from_slice(&env_change_payload_len.to_le_bytes());
+        payload.push(20); // EnvChangeTy::Routing
+        payload.extend_from_slice(&routing_data_len.to_le_bytes());
+        payload.push(0); // routing protocol: TCP
+        payload.extend_from_slice(&port.to_le_bytes());
+        payload.extend_from_slice(&(host_utf16.len() as u16).to_le_bytes());
+        for code_unit in host_utf16 {
+            payload.extend_from_slice(&code_unit.to_le_bytes());
+        }
+
+        // TokenDone: 0xFD
+        payload.push(0xFD);
+        payload.extend_from_slice(&0u16.to_le_bytes()); // status: 0
+        payload.extend_from_slice(&0u16.to_le_bytes()); // cur_cmd: 0
+        payload.extend_from_slice(&0u64.to_le_bytes()); // done_rows: 0 (8 bytes)
+
+        let total_len = (8 + payload.len()) as u16;
+        let mut packet = vec![
+            0x04, // PacketType::TabularResult
+            0x01, // PacketStatus::EndOfMessage
+            (total_len >> 8) as u8,
+            (total_len & 0xFF) as u8,
+            0x00,
+            0x00, // SPID
+            0x01, // Packet ID
+            0x00, // Window
+        ];
+        packet.extend(payload);
+        packet
+    }
+
+    fn mock_tds_loginack_response() -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.push(0xAD); // TokenType::LoginAck
+        let prog_name = "Microsoft SQL Server";
+        let prog_name_utf16: Vec<u16> = prog_name.encode_utf16().collect();
+        let loginack_len = (1 + 4 + 1 + prog_name_utf16.len() * 2 + 4) as u16;
+        payload.extend_from_slice(&loginack_len.to_le_bytes());
+        payload.push(1); // interface: SQL_TSQL
+        payload.extend_from_slice(&0x74000004u32.to_be_bytes()); // SqlServerN (TDS 7.4) in BigEndian
+        payload.push(prog_name_utf16.len() as u8);
+        for code_unit in prog_name_utf16 {
+            payload.extend_from_slice(&code_unit.to_le_bytes());
+        }
+        payload.extend_from_slice(&0x0F000000u32.to_le_bytes()); // version: 15.0.0.0
+
+        // TokenDone: 0xFD
+        payload.push(0xFD);
+        payload.extend_from_slice(&0u16.to_le_bytes()); // status: 0
+        payload.extend_from_slice(&0u16.to_le_bytes()); // cur_cmd: 0
+        payload.extend_from_slice(&0u64.to_le_bytes()); // done_rows: 0 (8 bytes)
+
+        let total_len = (8 + payload.len()) as u16;
+        let mut packet = vec![
+            0x04, // PacketType::TabularResult
+            0x01, // PacketStatus::EndOfMessage
+            (total_len >> 8) as u8,
+            (total_len & 0xFF) as u8,
+            0x00,
+            0x00, // SPID
+            0x01, // Packet ID
+            0x00, // Window
+        ];
+        packet.extend(payload);
+        packet
+    }
+
+    async fn read_mock_tds_packet(stream: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+        let mut header = [0u8; 8];
+        stream.read_exact(&mut header).await?;
+        let len = u16::from_be_bytes([header[2], header[3]]) as usize;
+        if len < 8 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid TDS packet length"));
+        }
+        let mut payload = vec![0u8; len - 8];
+        stream.read_exact(&mut payload).await?;
+        let mut packet = header.to_vec();
+        packet.extend(payload);
+        Ok(packet)
+    }
+
+    #[tokio::test]
+    async fn sqlserver_try_connect_follows_tds_routing_redirect() {
+        use tokio::io::AsyncWriteExt;
+        let hop1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hop1_port = hop1_listener.local_addr().unwrap().port();
+
+        let hop2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hop2_port = hop2_listener.local_addr().unwrap().port();
+
+        let hop1_task = tokio::spawn(async move {
+            let (mut socket, _) = hop1_listener.accept().await.unwrap();
+            read_mock_tds_packet(&mut socket).await.unwrap(); // PreLogin
+            socket.write_all(&mock_tds_prelogin_response()).await.unwrap();
+            read_mock_tds_packet(&mut socket).await.unwrap(); // Login7
+            socket.write_all(&mock_tds_routing_response("127.0.0.1", hop2_port)).await.unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let hop2_task = tokio::spawn(async move {
+            let (mut socket, _) = hop2_listener.accept().await.unwrap();
+            read_mock_tds_packet(&mut socket).await.unwrap(); // PreLogin
+            socket.write_all(&mock_tds_prelogin_response()).await.unwrap();
+            read_mock_tds_packet(&mut socket).await.unwrap(); // Login7
+            socket.write_all(&mock_tds_loginack_response()).await.unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+
+        let client = super::try_connect(
+            "127.0.0.1",
+            hop1_port,
+            true,
+            &AuthMethod::sql_server("sa", "password"),
+            None,
+            tiberius::EncryptionLevel::NotSupported,
+            None,
+            Duration::from_secs(3),
+        )
+        .await;
+
+        hop1_task.await.unwrap();
+        hop2_task.await.unwrap();
+
+        assert!(client.is_ok(), "client connection failed: {:?}", client.err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn sqlserver_windows_auth_never_falls_back_to_legacy_encryption() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+
+        for params in ["sqlserverAuth=windows", "sqlserverAuth=windows;trustServerCertificate=true"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let saw_plaintext_login = Arc::new(AtomicBool::new(false));
+            let attempts_server = Arc::clone(&attempts);
+            let login_flag = Arc::clone(&saw_plaintext_login);
+
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    attempts_server.fetch_add(1, Ordering::SeqCst);
+                    if read_mock_tds_packet(&mut socket).await.is_err() {
+                        continue;
+                    }
+                    // Advertise ENCRYPT_NOT_SUP (server does not support TLS).
+                    if socket.write_all(&mock_tds_prelogin_response()).await.is_err() {
+                        continue;
+                    }
+                    let _ = socket.flush().await;
+                    // Inspect the next packet (if any): Windows auth must attempt TLS (PreLogin-wrapped
+                    // ClientHello, packet type 0x12), never plaintext Login7 (packet type 0x10).
+                    if let Ok(packet) = read_mock_tds_packet(&mut socket).await {
+                        if packet.first() == Some(&0x10) {
+                            login_flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    // Close without completing TLS to simulate a server without TLS support.
+                    drop(socket);
+                }
+            });
+
+            let result = super::connect_with_port_explicit(
+                "127.0.0.1",
+                port,
+                true,
+                "",
+                "",
+                None,
+                Some(params),
+                Duration::from_secs(3),
+            )
+            .await;
+
+            server.abort();
+            assert!(result.is_err(), "Windows auth must fail when server does not support TLS ({params})");
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                1,
+                "Windows auth must not retry with Off/NotSupported legacy encryption fallbacks ({params})"
+            );
+            assert!(
+                !saw_plaintext_login.load(Ordering::SeqCst),
+                "Windows auth must never transmit Login7/SSPI without TLS ({params})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlserver_try_connect_enforces_max_routing_redirects() {
+        use tokio::io::AsyncWriteExt;
+        let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port1 = listener1.local_addr().unwrap().port();
+
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+
+        let listener3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port3 = listener3.local_addr().unwrap().port();
+
+        let t1 = tokio::spawn(async move {
+            let (mut socket, _) = listener1.accept().await.unwrap();
+            read_mock_tds_packet(&mut socket).await.unwrap();
+            socket.write_all(&mock_tds_prelogin_response()).await.unwrap();
+            read_mock_tds_packet(&mut socket).await.unwrap();
+            socket.write_all(&mock_tds_routing_response("127.0.0.1", port2)).await.unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let t2 = tokio::spawn(async move {
+            let (mut socket, _) = listener2.accept().await.unwrap();
+            read_mock_tds_packet(&mut socket).await.unwrap();
+            socket.write_all(&mock_tds_prelogin_response()).await.unwrap();
+            read_mock_tds_packet(&mut socket).await.unwrap();
+            socket.write_all(&mock_tds_routing_response("127.0.0.1", port3)).await.unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let t3 = tokio::spawn(async move {
+            let (mut socket, _) = listener3.accept().await.unwrap();
+            read_mock_tds_packet(&mut socket).await.unwrap();
+            socket.write_all(&mock_tds_prelogin_response()).await.unwrap();
+            read_mock_tds_packet(&mut socket).await.unwrap();
+            // 3rd redirect exceeds limit of 2 redirects
+            socket.write_all(&mock_tds_routing_response("127.0.0.1", 9999)).await.unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let result = super::try_connect(
+            "127.0.0.1",
+            port1,
+            true,
+            &AuthMethod::sql_server("sa", "password"),
+            None,
+            tiberius::EncryptionLevel::NotSupported,
+            None,
+            Duration::from_secs(3),
+        )
+        .await;
+
+        t1.await.unwrap();
+        t2.await.unwrap();
+        t3.await.unwrap();
+
+        let err = result.err().expect("should fail after exceeding max routing redirects");
+        assert!(err.contains("exceeded maximum routing redirects (2)"), "unexpected error message: {err}");
+    }
+
+    #[tokio::test]
+    async fn sqlserver_try_connect_routed_address_failure_reports_routed_endpoint() {
+        use tokio::io::AsyncWriteExt;
+        let hop1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hop1_port = hop1_listener.local_addr().unwrap().port();
+
+        // Pick a port that is guaranteed not to have a server listening
+        let dead_port = {
+            let temp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            temp.local_addr().unwrap().port()
+        };
+
+        let hop1_task = tokio::spawn(async move {
+            let (mut socket, _) = hop1_listener.accept().await.unwrap();
+            read_mock_tds_packet(&mut socket).await.unwrap();
+            socket.write_all(&mock_tds_prelogin_response()).await.unwrap();
+            read_mock_tds_packet(&mut socket).await.unwrap();
+            socket.write_all(&mock_tds_routing_response("127.0.0.1", dead_port)).await.unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let result = super::try_connect(
+            "127.0.0.1",
+            hop1_port,
+            true,
+            &AuthMethod::sql_server("sa", "password"),
+            None,
+            tiberius::EncryptionLevel::NotSupported,
+            None,
+            Duration::from_secs(3),
+        )
+        .await;
+
+        hop1_task.await.unwrap();
+
+        let err = result.err().expect("connection to closed port should fail");
+        assert!(
+            err.contains(&format!("SQL Server connection on routed address `127.0.0.1:{dead_port}` failed:")),
+            "error should mention routed address and port: {err}"
+        );
     }
 
     #[test]
@@ -5047,6 +7004,35 @@ mod tests {
     }
 
     #[test]
+    fn sqlserver_implicit_procedure_calls_keep_simple_query_path() {
+        for sql in [
+            "list_users",
+            "dbo.list_users;",
+            "[dbo].[list_users]",
+            "[dbo].[update] 1",
+            "\"dbo\".\"list_users\"",
+            "dbo.list_users @id = 1",
+            "-- run it\ndbo.list_users",
+            "/* outer /* inner */ UPDATE */ dbo.list_users",
+        ] {
+            assert!(!sqlserver_batch_can_use_execute(sql), "{sql}");
+        }
+
+        for sql in [
+            "-- comment only",
+            "/* [dbo].[list_users] */ UPDATE dbo.users SET active = 0;",
+            "-- dbo.list_users\nDELETE FROM dbo.users;",
+            "TRUNCATE TABLE dbo.users;",
+            "DROP TABLE dbo.users;",
+            "SET ANSI_NULLS ON;",
+            "USE [app];",
+            "GRANT INSERT ON dbo.users TO writer;",
+        ] {
+            assert!(sqlserver_batch_can_use_execute(sql), "{sql}");
+        }
+    }
+
+    #[test]
     fn sqlserver_result_returning_batches_keep_simple_query_path() {
         assert!(!sqlserver_batch_can_use_execute("SELECT * FROM dbo.users;"));
         assert!(!sqlserver_batch_can_use_execute("EXEC dbo.list_users;"));
@@ -5115,8 +7101,7 @@ mod tests {
 
         let first_result = source.split("async fn execute_simple_batch_first_result_with_max_rows").nth(1).unwrap();
         let first_result = first_result.split("fn strip_dbx_sqlserver_row_number_column").next().unwrap();
-        assert!(first_result
-            .contains("collect_first_result_limited(stream, start, max_rows, result_offset, sql, &query, None)"));
+        assert!(first_result.contains("collect_first_result_limited("));
         assert!(!first_result.contains("collect_result_sets_limited"));
     }
 
@@ -5148,7 +7133,7 @@ mod tests {
         let sql = sqlserver_indexes_sql("dbo", "DF_Rule");
 
         assert!(!sql.contains("STRING_AGG"));
-        assert!(sql.contains("FOR XML PATH"));
+        assert!(!sql.contains("FOR XML PATH"));
         assert!(sql.contains("OBJECT_ID(QUOTENAME(N'dbo') + N'.' + QUOTENAME(N'DF_Rule'))"));
     }
 
@@ -5170,6 +7155,30 @@ mod tests {
             assert!(sql.contains("i.is_disabled = 0"));
             assert!(sql.contains("i.is_hypothetical = 0"));
         }
+    }
+
+    #[test]
+    fn sqlserver_indexes_sql_reads_key_sort_directions() {
+        for sql in [sqlserver_indexes_sql("dbo", "orders"), sqlserver_legacy_indexes_sql("dbo", "orders")] {
+            assert!(sql.contains("c.name AS column_name, ic.is_included_column, ic.is_descending_key"), "{sql}");
+            assert!(
+                sql.contains("ORDER BY i.name, i.index_id, ic.is_included_column, ic.key_ordinal, ic.index_column_id"),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn sqlserver_index_columns_keep_delimiters_and_direction_alignment() {
+        let (keys, directions, included) = super::sqlserver_index_columns([
+            ("a,b", false, true),
+            ("tenant]", false, false),
+            ("extra,field", true, false),
+        ]);
+        assert_eq!(keys, ["a,b", "tenant]"]);
+        assert_eq!(directions, ["DESC", "ASC"]);
+        assert_eq!(included.unwrap(), ["extra,field"]);
+        assert!(super::sqlserver_index_columns([("id", false, true)]).2.is_none());
     }
 
     #[test]
@@ -5234,6 +7243,19 @@ mod tests {
     }
 
     #[test]
+    fn sqlserver_synonym_target_sql_reads_only_local_tables_and_views() {
+        let sql = sqlserver_synonym_target_sql();
+
+        assert!(sql.contains("FROM sys.synonyms sn"));
+        assert!(sql.contains("OBJECT_ID(sn.base_object_name)"));
+        assert!(sql.contains("COALESCE(NULLIF(@P1, N''), SCHEMA_NAME())"));
+        assert!(sql.contains("sn.name = @P2"));
+        assert!(sql.contains("PARSENAME(sn.base_object_name, 4) IS NULL"));
+        assert!(sql.contains("PARSENAME(sn.base_object_name, 3) = DB_NAME()"));
+        assert!(sql.contains("o.type IN ('U', 'V')"));
+    }
+
+    #[test]
     fn sqlserver_columns_sql_reads_computed_column_definitions() {
         let sql = sqlserver_columns_sql("dbo", "orders");
 
@@ -5279,8 +7301,7 @@ mod tests {
         assert!(sql.contains("ep.class = 1"));
         assert!(sql.contains("ep.minor_id = 0"));
         assert!(sql.contains("MS_Description"));
-        assert!(sql.contains("QUOTENAME('dbo')"));
-        assert!(sql.contains("QUOTENAME('users')"));
+        assert!(sql.contains("OBJECT_ID(QUOTENAME(N'dbo') + N'.' + QUOTENAME(N'users'))"));
     }
 
     #[test]
@@ -5291,7 +7312,7 @@ mod tests {
         assert!(sql.contains("STUFF((SELECT ', ' + te2.type_desc"));
         assert!(sql.contains("FOR XML PATH(''), TYPE"));
         assert!(sql.contains("t.is_disabled"));
-        assert!(sql.contains("OBJECT_ID('d''bo.t''able')"));
+        assert!(sql.contains("OBJECT_ID(QUOTENAME(N'd''bo') + N'.' + QUOTENAME(N't''able'))"));
         assert!(sql.contains("ORDER BY t.name"));
         assert!(!sql.contains("STRING_AGG"));
     }
@@ -5303,8 +7324,87 @@ mod tests {
         assert!(sql.contains("fk.delete_referential_action"));
         assert!(sql.contains("fk.update_referential_action"));
         assert!(sql.contains("sys.foreign_keys fk"));
-        assert!(sql.contains("OBJECT_ID('d''bo.t''able')"));
+        assert!(sql.contains("OBJECT_ID(QUOTENAME(N'd''bo') + N'.' + QUOTENAME(N't''able'))"));
         assert!(sql.contains("ORDER BY fk.name, fkc.constraint_column_id"));
+    }
+
+    #[test]
+    fn sqlserver_columns_sql_for_tables_appends_table_name_and_escapes_names() {
+        let sql = sqlserver_columns_sql_for_tables("dbo", &["orders".to_string(), "t'able".to_string()]);
+
+        assert!(sql.contains("o.name AS TABLE_NAME"));
+        assert!(sql.contains("IN (N'orders', N't''able')"));
+        assert!(sql.contains("s.name = N'dbo'"));
+        assert!(sql.contains("ORDER BY o.name, c.column_id"));
+    }
+
+    #[test]
+    fn sqlserver_columns_sql_for_tables_falls_back_to_the_default_schema() {
+        let sql = sqlserver_columns_sql_for_tables("", &["orders".to_string()]);
+
+        assert!(sql.contains("COALESCE((SELECT default_schema.name"));
+        // The per-table reader resolves the empty schema per object; the batched
+        // reader resolves it once through the default-schema fallback instead.
+        assert!(!sql.contains("OBJECT_SCHEMA_NAME(OBJECT_ID"));
+    }
+
+    #[test]
+    fn sqlserver_indexes_sql_for_tables_resolves_tables_through_sys_objects() {
+        let sql = sqlserver_indexes_sql_for_tables("dbo", &["orders".to_string()]);
+
+        assert!(sql.contains("JOIN sys.objects o ON o.object_id = i.object_id"));
+        assert!(sql.contains("OBJECT_NAME(i.object_id) AS TABLE_NAME"));
+        assert!(sql.contains("o.name IN (N'orders')"));
+        assert!(sql.contains("i.has_filter = 0"));
+    }
+
+    #[test]
+    fn sqlserver_legacy_indexes_sql_for_tables_omits_filter_columns() {
+        let sql = sqlserver_legacy_indexes_sql_for_tables("dbo", &["orders".to_string()]);
+
+        assert!(!sql.contains("i.filter_definition"));
+        assert!(!sql.contains("i.has_filter"));
+        assert!(sql.contains("CAST(NULL AS NVARCHAR(MAX)) AS filter_definition"));
+    }
+
+    #[test]
+    fn sqlserver_foreign_keys_and_triggers_sql_for_tables_join_the_parent_table() {
+        let tables = &["orders".to_string()];
+
+        let fk_sql = sqlserver_foreign_keys_sql_for_tables("dbo", tables);
+        assert!(fk_sql.contains("fk.update_referential_action, pt.name"));
+        assert!(fk_sql.contains("JOIN sys.tables pt ON fk.parent_object_id = pt.object_id"));
+        assert!(fk_sql.contains("pt.name IN (N'orders')"));
+        assert!(fk_sql.contains("ORDER BY pt.name, fk.name, fkc.constraint_column_id"));
+
+        let trigger_sql = sqlserver_triggers_sql_for_tables("dbo", tables);
+        assert!(trigger_sql.contains("JOIN sys.objects pt ON t.parent_id = pt.object_id"));
+        assert!(trigger_sql.contains("pt.name IN (N'orders')"));
+        assert!(trigger_sql.contains("pt.type IN ('U','V')"));
+        assert!(trigger_sql.contains("ORDER BY pt.name, t.name"));
+    }
+
+    #[test]
+    fn sqlserver_batch_metadata_chunks_keep_queries_bounded() {
+        let tables: Vec<String> = (0..450).map(|index| format!("t{index}")).collect();
+        let chunks = sqlserver_batch_metadata_chunks(&tables);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].len(), SQLSERVER_BATCH_METADATA_TABLES_PER_QUERY);
+        assert_eq!(chunks[2].len(), 50);
+
+        let single = vec!["only".to_string()];
+        let small = sqlserver_batch_metadata_chunks(&single);
+        assert_eq!(small.len(), 1);
+        assert_eq!(small[0].len(), 1);
+    }
+
+    #[test]
+    fn sqlserver_batch_table_key_maps_case_insensitive_rows_back() {
+        let mut result: std::collections::HashMap<String, Vec<()>> = std::collections::HashMap::new();
+        result.insert("Orders".to_string(), Vec::new());
+        assert_eq!(sqlserver_batch_table_key(&result, "Orders").as_deref(), Some("Orders"));
+        assert_eq!(sqlserver_batch_table_key(&result, "orders").as_deref(), Some("Orders"));
+        assert_eq!(sqlserver_batch_table_key(&result, "missing"), None);
     }
 
     #[test]
@@ -5388,14 +7488,14 @@ mod tests {
     }
 
     #[test]
-    fn sqlserver_metadata_sql_escapes_literals() {
-        let columns_sql = sqlserver_columns_sql("d'bo", "t'able");
-        let indexes_sql = sqlserver_indexes_sql("d'bo", "t'able");
+    fn sqlserver_metadata_sql_preserves_unicode_and_escapes_literals() {
+        let columns_sql = sqlserver_columns_sql("检验'室", "样品'表");
+        let indexes_sql = sqlserver_indexes_sql("检验'室", "样品'表");
 
-        assert!(columns_sql.contains("s.name = N'd''bo'"));
-        assert!(columns_sql.contains("o.name = 't''able'"));
+        assert!(columns_sql.contains("s.name = N'检验''室'"));
+        assert!(columns_sql.contains("o.name = N'样品''表'"));
         assert!(columns_sql.contains("sys.identity_columns"));
-        assert!(indexes_sql.contains("OBJECT_ID(QUOTENAME(N'd''bo') + N'.' + QUOTENAME(N't''able'))"));
+        assert!(indexes_sql.contains("OBJECT_ID(QUOTENAME(N'检验''室') + N'.' + QUOTENAME(N'样品''表'))"));
     }
 
     #[test]
@@ -5407,9 +7507,38 @@ mod tests {
             "s.name = COALESCE((SELECT default_schema.name FROM sys.schemas default_schema WHERE default_schema.name = SCHEMA_NAME()), N'dbo')"
         );
         assert!(sqlserver_list_tables_sql("", None, None, None).contains(&predicate));
-        assert!(sqlserver_columns_sql("\t", "orders")
-            .contains("s.name = OBJECT_SCHEMA_NAME(OBJECT_ID(QUOTENAME(N'orders')))"),);
-        assert!(sqlserver_indexes_sql("", "orders").contains("OBJECT_ID(QUOTENAME(N'orders'))"));
+        let columns_sql = sqlserver_columns_sql("\t", "orders");
+        assert!(columns_sql.contains(
+            "s.name = (SELECT dbx_schema.name FROM sys.schemas dbx_schema WHERE dbx_schema.schema_id = (SELECT TOP 1 dbx_object.schema_id FROM sys.objects dbx_object"
+        ));
+        assert!(sqlserver_indexes_sql("", "orders")
+            .contains("(SELECT TOP 1 dbx_object.object_id FROM sys.objects dbx_object"));
+    }
+
+    #[test]
+    fn sqlserver_blank_schema_metadata_avoids_sql_server_2008_builtins() {
+        // OBJECT_SCHEMA_NAME is 2008+; SQL Server 2005 answers error 195, which broke
+        // column/index loads (including the refresh right after CREATE TABLE) there.
+        for sql in [
+            sqlserver_columns_sql("", "orders"),
+            sqlserver_indexes_sql("", "orders"),
+            sqlserver_indexes_sql("dbo", "orders"),
+            sqlserver_list_tables_sql("", None, None, None),
+            sqlserver_foreign_keys_sql("", "orders"),
+            sqlserver_triggers_sql("", "orders"),
+            sqlserver_table_comment_sql("", "orders"),
+            sqlserver_synonym_target_sql().to_string(),
+        ] {
+            assert!(
+                !sql.to_ascii_uppercase().contains("OBJECT_SCHEMA_NAME"),
+                "SQL must stay SQL Server 2005 compatible: {sql}"
+            );
+        }
+
+        let columns_sql = sqlserver_columns_sql("", "orders");
+        assert!(columns_sql.contains("SCHEMA_ID(SCHEMA_NAME())"));
+        assert!(columns_sql.contains("SCHEMA_ID(N'dbo')"));
+        assert!(columns_sql.contains("dbx_object.name = N'orders'"));
     }
 
     #[test]
@@ -5448,8 +7577,10 @@ mod tests {
         let context = completion_context_from_query_result(QueryResult {
             columns: vec!["default_schema".to_string(), "engine_edition".to_string()],
             column_types: vec![],
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![],
             spatial_columns: vec![],
+            raw_key_cells: Vec::new(),
             spatial_values: vec![],
             rows: vec![vec![serde_json::json!("app_user"), serde_json::json!("8")]],
             affected_rows: 0,
@@ -5512,7 +7643,7 @@ mod tests {
 
         assert!(sql.contains("LOWER(o.name) LIKE LOWER('%temp%') ESCAPE '\\'"));
         assert!(sql.contains("LOWER(o.name) LIKE LOWER('%t%e%m%p%') ESCAPE '\\'"));
-        assert!(sql.contains("SELECT TOP (200)"));
+        assert!(sql.contains("SELECT TOP 200"));
     }
 
     #[test]
@@ -5538,7 +7669,7 @@ mod tests {
         let first_page = sqlserver_table_objects_sql("dbo", None, Some(1001), None);
         let next_page = sqlserver_table_objects_sql("dbo", None, Some(1001), Some(1000));
 
-        assert!(first_page.contains("SELECT TOP (1001)"));
+        assert!(first_page.contains("SELECT TOP 1001"));
         assert!(next_page.contains("__dbx_rn > 1000 AND __dbx_rn <= 2001"));
     }
 
@@ -5556,7 +7687,7 @@ mod tests {
 
         assert!(sql.contains("LOWER(o.name) LIKE LOWER('%sysu%') ESCAPE '\\'"));
         assert!(sql.contains("LOWER(o.name) LIKE LOWER('%s%y%s%u%') ESCAPE '\\'"));
-        assert!(sql.contains("SELECT TOP (200)"));
+        assert!(sql.contains("SELECT TOP 200"));
     }
 
     #[test]
@@ -5565,7 +7696,7 @@ mod tests {
 
         assert!(sql.contains("LOWER(o.name) LIKE LOWER('%u%') ESCAPE '\\'"));
         assert!(!sql.contains(" OR LOWER(o.name) LIKE"));
-        assert!(sql.contains("SELECT TOP (200)"));
+        assert!(sql.contains("SELECT TOP 200"));
     }
 
     #[test]
@@ -5588,7 +7719,7 @@ mod tests {
 
         let sql = sqlserver_completion_assistant_sql(&request, 100);
 
-        assert!(sql.contains("SELECT TOP (100)"));
+        assert!(sql.contains("SELECT TOP 100"));
         assert!(sql.contains("FROM sys.objects o"));
         assert!(sql.contains("o.type IN ('U','V')"));
         assert!(sql.contains("s.name = 'dbo'"));
@@ -5621,9 +7752,37 @@ mod tests {
         assert!(sql.contains("FROM sys.columns c"));
         assert!(sql.contains("o.name = 'Users'"));
         assert!(sql.contains("LOWER(c.name) LIKE LOWER('%id%') ESCAPE '\\'"));
-        assert!(sql.contains("CAST(NULL AS NVARCHAR(MAX)) AS object_comment"));
+        assert!(sql.contains("ep.value AS object_comment"));
+        assert!(sql.contains("ep.class = 1 AND ep.major_id = c.object_id AND ep.minor_id = c.column_id"));
+        assert!(sql.contains("ep.name = N'MS_Description'"));
         assert!(sql.contains("ORDER BY c.column_id"));
         assert!(!sql.contains("AS dbx_completion ORDER BY name"));
+    }
+
+    #[test]
+    fn sqlserver_completion_assistant_column_search_can_match_comments() {
+        let request = CompletionAssistantRequest {
+            connection_id: "c1".to_string(),
+            database: "app".to_string(),
+            schema: Some("dbo".to_string()),
+            object_kinds: vec![CompletionAssistantObjectKind::Column],
+            mask: "order".to_string(),
+            case_sensitive: false,
+            global_search: false,
+            max_results: Some(50),
+            search_in_comments: true,
+            search_in_definitions: false,
+            parent_schema: Some("dbo".to_string()),
+            parent_name: Some("Users".to_string()),
+            match_mode: Some(CompletionAssistantMatchMode::Contains),
+        };
+
+        let sql = sqlserver_completion_assistant_sql(&request, 50);
+
+        // The comment predicate references the OUTER APPLY alias, so it must be
+        // valid inside the column query too (it previously had no ep source).
+        assert!(sql.contains("LOWER(COALESCE(ep.value, '')) LIKE LOWER('%order%') ESCAPE '\\'"));
+        assert!(sql.contains("OUTER APPLY (SELECT CAST(ep.value AS NVARCHAR(MAX)) AS value FROM sys.extended_properties ep WHERE ep.class = 1 AND ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.name = N'MS_Description') ep"));
     }
 
     #[test]
@@ -5671,7 +7830,8 @@ mod tests {
 
         let sql = sqlserver_completion_assistant_sql(&request, 100);
 
-        assert!(sql.contains("FROM tempdb.sys.all_objects o"));
+        assert!(sql.contains("FROM tempdb.sys.all_objects o WITH (NOLOCK)"));
+        assert!(sql.contains("JOIN tempdb.sys.schemas s WITH (NOLOCK)"));
         assert!(sql.contains("o.type = 'U'"));
         assert!(sql.contains("LOWER(o.name) LIKE LOWER('#Temp%') ESCAPE '\\'"));
         assert!(sql.contains("CAST(NULL AS NVARCHAR(128)) AS parent_schema"));
@@ -6011,8 +8171,10 @@ mod tests {
         let mut result = QueryResult {
             columns: vec!["id".to_string(), "__dbx_row_num".to_string()],
             column_types: vec!["int".to_string(), "bigint".to_string()],
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![],
             spatial_columns: vec![],
+            raw_key_cells: Vec::new(),
             spatial_values: vec![],
             rows: vec![vec![serde_json::json!(42), serde_json::json!(101)]],
             affected_rows: 0,
@@ -6413,7 +8575,7 @@ mod tests {
         .unwrap();
 
         assert!(rewritten.sql.contains(
-            "FROM (SELECT TOP (100) PERCENT id, value FROM sys.extended_properties ORDER BY major_id) AS [dbx_unsafe_source]"
+            "FROM (SELECT TOP 100 PERCENT id, value FROM sys.extended_properties ORDER BY major_id) AS [dbx_unsafe_source]"
         ));
         assert!(!rewritten.sql.ends_with("ORDER BY [major_id]"));
 
@@ -6437,7 +8599,7 @@ mod tests {
         )
         .unwrap();
         assert!(rewritten.sql.contains("ORDER BY UPPER(id)"));
-        assert!(rewritten.sql.contains("SELECT TOP (100) PERCENT"));
+        assert!(rewritten.sql.contains("SELECT TOP 100 PERCENT"));
 
         // ORDER BY targeting a rewritten geometry column keeps the native
         // ordering inside the derived table rather than ordering by WKT.
@@ -6460,14 +8622,14 @@ mod tests {
         )
         .unwrap();
         assert!(rewritten.sql.contains("ORDER BY polygon"));
-        assert!(rewritten.sql.contains("SELECT TOP (100) PERCENT"));
+        assert!(rewritten.sql.contains("SELECT TOP 100 PERCENT"));
     }
 
     #[test]
     fn sqlserver_skips_top_percent_when_inner_order_by_carries_offset_fetch() {
         // TOP cannot combine with OFFSET/FETCH in the same query scope, and the
         // OFFSET/FETCH tail already makes ORDER BY legal inside the derived
-        // table, so the inner fallback must not inject TOP (100) PERCENT.
+        // table, so the inner fallback must not inject TOP 100 PERCENT.
         let rewritten = build_sqlserver_unsafe_type_query(
             "SELECT id, value FROM sys.extended_properties ORDER BY major_id OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY",
             &[
@@ -6490,7 +8652,16 @@ mod tests {
         assert!(rewritten.sql.contains(
             "FROM (SELECT id, value FROM sys.extended_properties ORDER BY major_id OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY) AS [dbx_unsafe_source]"
         ));
-        assert!(!rewritten.sql.contains("TOP (100) PERCENT"));
+        assert!(!rewritten.sql.contains("TOP 100 PERCENT"));
+    }
+
+    #[test]
+    fn sqlserver_top_percent_separates_adjacent_projection_tokens() {
+        assert_eq!(super::add_sqlserver_top_percent("SELECT.5"), "SELECT TOP 100 PERCENT .5");
+        assert_eq!(
+            super::add_sqlserver_top_percent("SELECT DISTINCT[id] FROM t"),
+            "SELECT DISTINCT TOP 100 PERCENT [id] FROM t"
+        );
     }
 
     #[test]
@@ -6518,8 +8689,8 @@ mod tests {
 
         assert!(rewritten
             .sql
-            .contains("SELECT DISTINCT TOP (100) PERCENT id, value FROM sys.extended_properties ORDER BY major_id"));
-        assert!(!rewritten.sql.contains("TOP (100) PERCENT DISTINCT"));
+            .contains("SELECT DISTINCT TOP 100 PERCENT id, value FROM sys.extended_properties ORDER BY major_id"));
+        assert!(!rewritten.sql.contains("TOP 100 PERCENT DISTINCT"));
 
         let rewritten_all = build_sqlserver_unsafe_type_query(
             "SELECT ALL id, value FROM sys.extended_properties ORDER BY major_id",
@@ -6540,7 +8711,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(rewritten_all.sql.contains("SELECT ALL TOP (100) PERCENT id, value FROM sys.extended_properties"));
+        assert!(rewritten_all.sql.contains("SELECT ALL TOP 100 PERCENT id, value FROM sys.extended_properties"));
     }
 
     #[test]
@@ -6568,7 +8739,7 @@ mod tests {
         .unwrap();
 
         assert!(rewritten.sql.contains(
-            "FROM (SELECT TOP (100) PERCENT id, value\nFROM sys.extended_properties -- keep source comment\nORDER BY major_id\n) AS [dbx_unsafe_source]"
+            "FROM (SELECT TOP 100 PERCENT id, value\nFROM sys.extended_properties -- keep source comment\nORDER BY major_id\n) AS [dbx_unsafe_source]"
         ));
         assert!(!rewritten.sql.contains("-- keep source comment ORDER BY"));
     }
@@ -6662,8 +8833,8 @@ mod tests {
     fn sqlserver_result_type_probe_keeps_modern_and_legacy_paths_in_one_round_trip() {
         assert!(SQLSERVER_RESULT_TYPE_PROBE_SQL.contains("sys.dm_exec_describe_first_result_set"));
         assert!(SQLSERVER_RESULT_TYPE_PROBE_SQL.contains("##dbx_result_type_probe_"));
-        assert!(SQLSERVER_RESULT_TYPE_PROBE_SQL.contains("SELECT TOP (0) * INTO"));
-        assert!(SQLSERVER_RESULT_TYPE_PROBE_SQL.contains("CAST(@P4 AS nvarchar(max)) + N'SELECT TOP (0) * INTO"));
+        assert!(SQLSERVER_RESULT_TYPE_PROBE_SQL.contains("SELECT TOP 0 * INTO"));
+        assert!(SQLSERVER_RESULT_TYPE_PROBE_SQL.contains("CAST(@P4 AS nvarchar(max)) + N'SELECT TOP 0 * INTO"));
         assert!(SQLSERVER_RESULT_TYPE_PROBE_SQL.contains("N' FROM ' + @P3"));
         assert!(SQLSERVER_RESULT_TYPE_PROBE_SQL.contains("FROM tempdb.sys.columns"));
         assert!(!SQLSERVER_RESULT_TYPE_PROBE_SQL.contains("FMTONLY"));
@@ -7354,5 +9525,34 @@ mod tests {
         );
 
         client.simple_query("DROP TABLE #dbx_mixed_srid").await.unwrap().into_results().await.unwrap();
+    }
+
+    #[test]
+    fn sqlserver_object_statistics_catalog_sql_avoids_privileged_views() {
+        let sql = super::sqlserver_object_statistics_catalog_sql("dbo");
+
+        // The whole point of the fallback: no DMV, so no VIEW DATABASE STATE.
+        assert!(!sql.contains("dm_db_partition_stats"));
+        assert!(sql.contains("sys.partitions"));
+        assert!(sql.contains("sys.allocation_units"));
+        assert!(sql.contains("s.name = 'dbo'"));
+        assert!(sql.contains("o.type = 'U'"));
+        // LOB allocation units key on partition_id; the others on hobt_id.
+        assert!(sql.contains("au.type IN (1, 3) AND au.container_id = p.hobt_id"));
+        assert!(sql.contains("au.type = 2 AND au.container_id = p.partition_id"));
+        // Rows are aggregated apart from bytes so allocation units cannot
+        // multiply a partition's row count.
+        assert!(sql.contains("SUM(p.rows) AS estimated_rows"));
+        assert!(!sql.contains("SUM(CASE WHEN p.index_id"));
+    }
+
+    #[test]
+    fn sqlserver_object_statistics_sql_variants_quote_the_schema() {
+        for sql in
+            [super::sqlserver_object_statistics_dmv_sql("it's"), super::sqlserver_object_statistics_catalog_sql("it's")]
+        {
+            assert!(sql.contains("s.name = 'it''s'"));
+        }
+        assert!(super::sqlserver_object_statistics_dmv_sql("dbo").contains("dm_db_partition_stats"));
     }
 }

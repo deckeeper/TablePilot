@@ -26,7 +26,7 @@ const CREATE_TABLE_DISABLED_NOTE: &str =
     "-- This transfer has structure DDL disabled (createTable = false): no structure statements will run.";
 
 /// Emitted when the transfer also moves non-table schema objects whose DDL this preview
-/// deliberately does not expand (views, routines, triggers, standalone sequences, ...).
+/// does not expand (except for the MySQL overwrite path, which is rendered explicitly).
 const UNEXPANDED_OBJECTS_NOTE: &str = "\
 -- Additional schema objects selected by this request (or the legacy PostgreSQL default) are transferred.
 -- Their generated DDL is not expanded in this preview.";
@@ -49,25 +49,72 @@ pub(super) async fn build_structure_preview(
     source_pool_key: &str,
     target_pool_key: &str,
 ) -> Result<TransferStructurePreview, String> {
+    let xugu_plan = if *source_db_type == DatabaseType::Xugu
+        && *target_db_type == DatabaseType::Xugu
+        && should_transfer_schema_objects(source_db_type, target_db_type, request)
+    {
+        Some(xugu_objects::prepare(state, request, source_pool_key).await?)
+    } else {
+        None
+    };
+    let schema_object_preview = if let Some(plan) = &xugu_plan {
+        Some(plan.preview_after_tables())
+    } else {
+        mysql_schema_object_preview_sql(
+            state,
+            request,
+            source_db_type,
+            target_db_type,
+            source_pool_key,
+            target_pool_key,
+        )
+        .await?
+    };
     if !request.create_table {
+        let mut sections = vec![if request.has_package_selection()
+            && matches!(source_db_type, DatabaseType::Oracle | DatabaseType::OceanbaseOracle)
+        {
+            "-- Table creation is disabled; selected package definitions are reviewed separately.".into()
+        } else {
+            CREATE_TABLE_DISABLED_NOTE.to_string()
+        }];
+        if let Some(plan) = &xugu_plan {
+            sections.push(plan.preview_before_tables());
+        }
+        if let Some(sql) = &schema_object_preview {
+            sections.push(sql.clone());
+        }
         return Ok(TransferStructurePreview {
-            sql: CREATE_TABLE_DISABLED_NOTE.to_string(),
+            sql: sections.join("\n\n"),
             tables: Vec::new(),
             operations: Vec::new(),
+            schema_objects_expanded: schema_object_preview.is_some(),
         });
     }
 
     let pg_compat_transfer = is_postgres_compat_transfer(source_db_type, target_db_type);
+    let source_quote =
+        opengauss_pool_identifier_quote(state, &request.source_connection_id, source_pool_key, source_db_type).await?;
+    let target_quote =
+        opengauss_pool_identifier_quote(state, &request.target_connection_id, target_pool_key, target_db_type).await?;
     let index_if_not_exists = pg_compat_transfer && target_supports_if_not_exists_ddl(state, target_pool_key).await;
+    let pg_capabilities = if pg_compat_transfer {
+        postgres_transfer_catalog_capabilities(state, source_pool_key).await?
+    } else {
+        PostgresTransferCatalogCapabilities::default()
+    };
     // Two execution paths create the target schema before any table does: the inline ensure in
     // `create_transfer_target_table` (PostgreSQL-dialect target from another family) and
     // `transfer_postgres_schema_dependencies` (PostgreSQL→PostgreSQL). Plan the same statement
     // for either, deciding it with a read-only existence check instead of executing anything.
-    let create_schema_sql = if is_postgres_transfer_dialect(target_db_type)
+    let create_schema_sql = if is_postgres_family_target(target_db_type)
         && !request.target_schema.trim().is_empty()
         && !postgres_schema_exists(state, target_pool_key, &request.target_schema).await?
     {
-        Some(format!("CREATE SCHEMA {}", quote_identifier(&request.target_schema, target_db_type)))
+        Some(format!(
+            "CREATE SCHEMA {}",
+            quote_identifier_with_explicit_quote(&request.target_schema, target_db_type, target_quote.as_deref())
+        ))
     } else {
         None
     };
@@ -76,6 +123,9 @@ pub(super) async fn build_structure_preview(
     let (tables, known_foreign_keys) = sorted_source_tables_with_foreign_keys(state, request).await;
 
     let mut sections: Vec<String> = Vec::new();
+    if let Some(plan) = &xugu_plan {
+        sections.push(plan.preview_before_tables());
+    }
     let mut operations = Vec::new();
     let mut deferred_fk_operations = Vec::new();
     if let Some(create_schema_sql) = &create_schema_sql {
@@ -114,6 +164,7 @@ pub(super) async fn build_structure_preview(
                  DDL for it"
             );
             planned_tables.push(TransferStructurePreviewTable {
+                oracle_plan: None,
                 source_table: table.clone(),
                 target_table,
                 preexisting: true,
@@ -136,14 +187,23 @@ pub(super) async fn build_structure_preview(
             &known_foreign_keys,
             pg_compat_transfer,
             index_if_not_exists,
+            &pg_capabilities,
+            source_quote.as_deref(),
         )
         .await?;
         deferred_fk_alters.extend(planned.deferred_fk_alters);
         operations.extend(planned.operations);
         deferred_fk_operations.extend(planned.deferred_fk_operations);
 
-        let section = format!("-- {} -> {}\n{}", table, target_table, statement_block(&planned.statements));
+        let block = statement_block(&planned.statements);
+        let section = format!(
+            "-- {} -> {}\n{}",
+            table,
+            target_table,
+            opengauss::quote_postgres_ddl(&block, target_quote.as_deref())
+        );
         planned_tables.push(TransferStructurePreviewTable {
+            oracle_plan: planned.oracle_plan,
             source_table: table.clone(),
             target_table,
             preexisting: false,
@@ -165,12 +225,100 @@ pub(super) async fn build_structure_preview(
         ));
     }
     operations.extend(deferred_fk_operations);
-    sections.extend(unexpanded_schema_object_notes(source_db_type, target_db_type, request));
+    if let Some(sql) = schema_object_preview {
+        sections.push(sql);
+    } else {
+        sections.extend(unexpanded_schema_object_notes(source_db_type, target_db_type, request));
+    }
 
-    Ok(TransferStructurePreview { sql: sections.join("\n\n"), tables: planned_tables, operations })
+    Ok(TransferStructurePreview {
+        sql: sections.join("\n\n"),
+        tables: planned_tables,
+        operations,
+        schema_objects_expanded: xugu_plan.is_some()
+            || request.mode == TransferMode::Overwrite
+                && transfer_object_family(source_db_type) == Some(TransferObjectFamily::Mysql)
+                && transfer_object_family(target_db_type) == Some(TransferObjectFamily::Mysql)
+                && request.object_selection_mode().selections().iter().any(|selection| {
+                    selection.object_type != TransferObjectKind::Table
+                        && transfer_object_kinds_for_family(&TransferObjectFamily::Mysql)
+                            .contains(&selection.object_type)
+                        && !selection.names.is_empty()
+                }),
+    })
+}
+
+/// Expands the MySQL overwrite path in the read-only structure preview. The
+/// executor re-reads the same source DDL and target existence state, but the
+/// preview intentionally never executes any generated DDL.
+async fn mysql_schema_object_preview_sql(
+    state: &Arc<AppState>,
+    request: &TransferRequest,
+    source_db_type: &DatabaseType,
+    target_db_type: &DatabaseType,
+    source_pool_key: &str,
+    target_pool_key: &str,
+) -> Result<Option<String>, String> {
+    if request.mode != TransferMode::Overwrite
+        || transfer_object_family(source_db_type) != Some(TransferObjectFamily::Mysql)
+        || transfer_object_family(target_db_type) != Some(TransferObjectFamily::Mysql)
+    {
+        return Ok(None);
+    }
+    let selections = request.object_selection_mode().selections();
+    let supported_kinds = transfer_object_kinds_for_family(&TransferObjectFamily::Mysql);
+    if !selections.iter().any(|selection| {
+        selection.object_type != TransferObjectKind::Table
+            && supported_kinds.contains(&selection.object_type)
+            && !selection.names.is_empty()
+    }) {
+        return Ok(None);
+    }
+
+    let source_database = &request.source_database;
+    let target_database = if request.target_database.trim().is_empty() {
+        source_database.as_str()
+    } else {
+        request.target_database.as_str()
+    };
+    let mut sections = Vec::new();
+    let order = ordered_transfer_object_kinds(
+        selections
+            .iter()
+            .filter(|selection| {
+                selection.object_type != TransferObjectKind::Table && supported_kinds.contains(&selection.object_type)
+            })
+            .map(|selection| selection.object_type)
+            .collect(),
+    );
+    for kind in order {
+        for name in selected_object_names(selections, &kind) {
+            let exists_sql = target_object_exists_sql(&DatabaseType::Mysql, target_database, &name, &kind)?;
+            let exists = !execute_on_pool(state, target_pool_key, &exists_sql).await?.rows.is_empty();
+            let query = mysql_object_source_query(&kind, source_database, &name)?;
+            let result = execute_on_pool(state, source_pool_key, &query).await?;
+            let raw_ddl = mysql_object_ddl_from_result(&kind, source_database, &result.rows)?;
+            let ddl = rewrite_mysql_schema_qualifier(&strip_mysql_definer(&raw_ddl), source_database, target_database);
+            let validation_name =
+                if exists && matches!(kind, TransferObjectKind::Procedure | TransferObjectKind::Function) {
+                    Some(mysql_transfer_validation_routine_name(&request.transfer_id, target_database, &kind, &name))
+                } else {
+                    None
+                };
+            let statements = if exists {
+                mysql_object_replacement_statements(&kind, target_database, &name, &ddl, validation_name.as_deref())?
+            } else {
+                vec![ddl]
+            };
+            let operation = if exists { "Replace" } else { "Create" };
+            sections.push(format!("-- {operation} MySQL {kind:?} {name}\n{}", statement_block(&statements)));
+        }
+    }
+    Ok((!sections.is_empty()).then(|| sections.join("\n\n")))
 }
 
 struct PlannedTableStructure {
+    oracle_plan: Option<ddl_plan::PreparedTableDdl>,
     statements: Vec<String>,
     operations: Vec<TransferStructureOperation>,
     deferred_fk_alters: Vec<String>,
@@ -267,8 +415,10 @@ async fn plan_table_structure(
     known_foreign_keys: &HashMap<String, Vec<db::ForeignKeyInfo>>,
     pg_compat_transfer: bool,
     index_if_not_exists: bool,
+    capabilities: &PostgresTransferCatalogCapabilities,
+    source_quote: Option<&str>,
 ) -> Result<PlannedTableStructure, String> {
-    let preserves_target_table_name = target_table == table;
+    let preserves_target_table_name = target_table == table && request.preserves_column_names();
     let columns = source_transfer_columns(state, request, table, source_pool_key).await?;
     let table_comment = source_table_comment(state, request, table, source_db_type).await;
 
@@ -276,12 +426,16 @@ async fn plan_table_structure(
     let owned_sequences = plan_postgres_owned_sequences_for_transfer(
         state,
         request,
-        table,
-        source_pool_key,
-        target_pool_key,
-        pg_compat_transfer,
-        preserves_target_table_name,
-        false,
+        &PostgresOwnedSequenceTransferContext {
+            table,
+            source_pool_key,
+            target_pool_key,
+            pg_compat_transfer,
+            preserves_target_table_name,
+            target_table_preexisting: false,
+            capabilities,
+            source_quote,
+        },
     )
     .await?;
     // Shared with `create_transfer_target_table`: the same helper renders the DDL that runs.
@@ -296,8 +450,10 @@ async fn plan_table_structure(
         &columns,
         table_comment.as_deref(),
         known_foreign_keys,
+        source_quote,
     )
     .await?;
+    let oracle_plan = request.has_package_selection().then(|| prepared.clone());
     let ddl = if pg_compat_transfer && !owned_sequences.owned_sequences.is_empty() {
         rewrite_postgres_serial_columns_for_transfer(
             &prepared.ddl,
@@ -327,15 +483,22 @@ async fn plan_table_structure(
     // metadata below. A statement the create pass filters out must never appear here.
     statements.extend(transfer_ddl_statements(&ddl, target_db_type));
 
+    let target_columns = request.target_columns(&columns);
     let comment_statements = generate_comment_ddl_with_column_quoting(
-        &columns,
+        &target_columns,
         target_table,
         &request.target_schema,
         target_db_type,
         table_comment.as_deref(),
         request.quote_target_column_names,
     );
-    operations.extend(comment_operations(&columns, table, target_table, target_db_type, table_comment.as_deref()));
+    operations.extend(comment_operations(
+        &target_columns,
+        table,
+        target_table,
+        target_db_type,
+        table_comment.as_deref(),
+    ));
     statements.extend(comment_statements);
 
     for sequence in &owned_sequences.owned_sequences {
@@ -360,11 +523,12 @@ async fn plan_table_structure(
             table,
         )
         .await?;
-        statements.extend(generate_postgres_index_ddl(
+        statements.extend(generate_postgres_index_ddl_with_source_quote(
             &indexes,
             target_table,
             &request.target_schema,
             index_if_not_exists,
+            source_quote,
         ));
         operations.extend(postgres_index_operations(&indexes, table, target_table));
 
@@ -390,6 +554,7 @@ async fn plan_table_structure(
     }
 
     Ok(PlannedTableStructure {
+        oracle_plan,
         statements,
         operations,
         deferred_fk_alters: prepared.deferred_fk_alters,
@@ -512,10 +677,17 @@ fn unexpanded_schema_object_notes(
         TransferObjectSelectionMode::LegacyUnspecified => return vec![UNEXPANDED_OBJECTS_NOTE.to_string()],
         TransferObjectSelectionMode::Explicit(selections) => selections,
     };
-    let mut notes = vec![UNEXPANDED_OBJECTS_NOTE.to_string()];
+    let mut notes = Vec::new();
     for selection in selections {
-        if selection.object_type == TransferObjectKind::Table || selection.names.is_empty() {
+        if matches!(
+            selection.object_type,
+            TransferObjectKind::Table | TransferObjectKind::Package | TransferObjectKind::PackageBody
+        ) || selection.names.is_empty()
+        {
             continue;
+        }
+        if notes.is_empty() {
+            notes.push(UNEXPANDED_OBJECTS_NOTE.to_string());
         }
         notes.push(format!("-- {}: {}", preview_object_kind_label(&selection.object_type), selection.names.join(", ")));
     }
@@ -529,9 +701,12 @@ fn preview_object_kind_label(kind: &TransferObjectKind) -> &'static str {
         TransferObjectKind::MaterializedView => "Materialized views",
         TransferObjectKind::Procedure => "Procedures",
         TransferObjectKind::Function => "Functions",
+        TransferObjectKind::Package => "Packages",
+        TransferObjectKind::PackageBody => "Package bodies",
         TransferObjectKind::Trigger => "Triggers",
         TransferObjectKind::Sequence => "Sequences",
         TransferObjectKind::Event => "Events",
+        TransferObjectKind::Synonym => "Synonyms",
     }
 }
 
@@ -550,8 +725,37 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn internal_table_provenance_is_not_part_of_the_legacy_structure_payload() {
+        let table = TransferStructurePreviewTable {
+            source_table: "source".into(),
+            target_table: "target".into(),
+            preexisting: false,
+            sql: "CREATE TABLE target (N NUMBER)".into(),
+            oracle_plan: Some(ddl_plan::PreparedTableDdl {
+                ddl: "CREATE TABLE target (N NUMBER)".into(),
+                reused_source_ddl: true,
+                deferred_fk_alters: Vec::new(),
+                deferred_fk_names: Vec::new(),
+                source_evidence: Some(json!({"sourceDdl":"full original input"})),
+            }),
+        };
+        assert_eq!(
+            table.oracle_plan.as_ref().unwrap().source_evidence.as_ref().unwrap()["sourceDdl"],
+            "full original input"
+        );
+        assert_eq!(
+            serde_json::to_value(&table).unwrap(),
+            json!({
+                "sourceTable":"source", "targetTable":"target", "preexisting":false,
+                "sql":"CREATE TABLE target (N NUMBER)",
+            })
+        );
+    }
+
+    #[test]
     fn structured_ddl_metadata_produces_operation_dtos() {
         let index = db::IndexInfo {
+            owner: None,
             key_directions: Vec::new(),
             visibility: None,
             key_metadata_complete: false,
@@ -633,7 +837,7 @@ mod tests {
             is_called: None,
         };
         let create_sequence_sql =
-            generate_postgres_transfer_sequence_create_ddl(&sequence_definition, "reporting", false);
+            generate_postgres_transfer_sequence_create_ddl(&sequence_definition, "reporting", false, true);
         let bind_sequence_sql = postgres_owned_sequence_bind_sql(&request, &sequence);
         let create_sequence_operation =
             sequence_operation(TransferStructureOperationKind::CreateSequence, &sequence, "orders");
