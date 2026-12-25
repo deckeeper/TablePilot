@@ -1,11 +1,13 @@
-import { requiresDamengIdentifierQuote, requiresMysqlIdentifierQuote, requiresOracleIdentifierQuote, requiresPostgresIdentifierQuote } from "@/lib/sql/sqlIdentifier";
+import { requiresClickhouseIdentifierQuote, requiresDamengIdentifierQuote, requiresMysqlIdentifierQuote, requiresOracleIdentifierQuote, requiresPostgresIdentifierQuote } from "@/lib/sql/sqlIdentifier";
 import { tokenIsIdentifier, tokenizeSqlSemantic, unquoteSqlSemanticIdentifier } from "@/lib/sql/semantic/tokens";
 import type { SqlSemanticToken } from "@/lib/sql/semantic/types";
 import { formatSqlForDisplay, sqlFormatDialectForDbType, type SqlFormatDialect } from "@/lib/sql/sqlFormatter";
 import { DEFAULT_SQL_FORMATTER_SETTINGS, type SqlFormatterSettings } from "@/lib/sql/sqlFormatterConfig";
 import { applyDdlStoragePreference } from "@/lib/sql/ddlStorage";
-import { formatStarRocksDdlForDisplay } from "@/lib/sql/starrocksDdlDisplay";
+import { compactDdlSql } from "@/lib/sql/ddlCompact";
+import { formatStarRocksDdlForDisplay, formatStarRocksViewForDisplay } from "@/lib/sql/starrocksDdlDisplay";
 import { dropsSchemaQualifier, quoteTableIdentifier } from "@/lib/table/tableSelectSql";
+import { kingbaseSqlDatabaseType, quoteFoldingDatabaseTypeForConnection, type JdbcDialectConnection } from "@/lib/database/jdbcDialect";
 import type { DatabaseType } from "@/types/database";
 
 const SIMPLE_SQLSERVER_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -30,8 +32,11 @@ type DdlColumnAttributePositions = {
 function canRenderUnquoted(identifier: string, dialect: SqlFormatDialect): boolean {
   switch (dialect) {
     case "mysql":
-    case "clickhouse":
+    // TDengine quotes identifiers with backticks like MySQL.
+    case "tdengine":
       return !requiresMysqlIdentifierQuote(identifier);
+    case "clickhouse":
+      return !requiresClickhouseIdentifierQuote(identifier);
     case "postgres":
     case "sqlite":
     case "duckdb":
@@ -63,6 +68,23 @@ export function ddlFormatDialectFor(options: { formatDialect?: SqlFormatDialect;
   return options.highlightDialect ?? fromDatabaseType ?? "generic";
 }
 
+/**
+ * Resolve the identifier-folding dialect used when removing optional identifier
+ * quotes (#17260). A Kingbase compatibility mode decides how bare names fold,
+ * so it must win over a caller-supplied formatter dialect computed from the
+ * physical connection type (`kingbase` → `postgres`); every other connection
+ * keeps the formatter dialect it was given.
+ */
+export function ddlQuoteFoldingDialectFor(options: { connection?: JdbcDialectConnection; formatDialect?: SqlFormatDialect; databaseType?: DatabaseType; highlightDialect?: SqlFormatDialect }): SqlFormatDialect {
+  const kingbaseType = kingbaseSqlDatabaseType(options.connection);
+  if (kingbaseType) return sqlFormatDialectForDbType(kingbaseType);
+  return ddlFormatDialectFor({
+    formatDialect: options.formatDialect,
+    databaseType: quoteFoldingDatabaseTypeForConnection(options.connection) ?? options.databaseType,
+    highlightDialect: options.highlightDialect,
+  });
+}
+
 /** Removes dialect identifier quotes from safe names while preserving strings, comments, and unsafe names. */
 export function omitDdlIdentifierQuotes(sql: string, dialect: SqlFormatDialect): string {
   const tokens = tokenizeSqlSemantic(sql, dialect === "sqlserver" ? "sqlserver" : dialect);
@@ -85,6 +107,7 @@ export function omitDdlIdentifierQuotes(sql: string, dialect: SqlFormatDialect):
 const SIMPLE_ORACLE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_$#]*$/;
 
 export interface GeneratedDdlIdentifierQuoteOptions {
+  databaseType?: DatabaseType;
   /**
    * Set by structure editors whose edited table already stores a lowercase or
    * mixed-case identifier. Oracle folds bare identifiers to uppercase, so
@@ -104,7 +127,8 @@ export interface GeneratedDdlIdentifierQuoteOptions {
  */
 export function formatGeneratedDdlIdentifierQuotes(sql: string, dialect: SqlFormatDialect, quoteIdentifiers: boolean, options: GeneratedDdlIdentifierQuoteOptions = {}): string {
   if (quoteIdentifiers) return sql;
-  if (dialect !== "oracle") return omitDdlIdentifierQuotes(sql, dialect);
+  // Kingbase uses Oracle folding rules, but quoted names still identify exact objects.
+  if (dialect !== "oracle" || options.databaseType === "kingbase") return omitDdlIdentifierQuotes(sql, dialect);
 
   const preserveCaseSensitive = options.preserveCaseSensitiveIdentifiers === true;
   const tokens = tokenizeSqlSemantic(sql, dialect);
@@ -389,8 +413,7 @@ function findLineIndex(lineStarts: number[], position: number): number {
   return 0;
 }
 
-function findCreateTableBody(sql: string, dialect: SqlFormatDialect): { start: number; end: number } | undefined {
-  const tokens = tokenizeSqlSemantic(sql, dialect);
+function findCreateTableBody(tokens: readonly SqlSemanticToken[]): DdlSpan | undefined {
   const createIndex = tokens.findIndex((token) => token.kind === "word" && token.normalized === "create");
   if (createIndex < 0) return undefined;
 
@@ -413,6 +436,29 @@ function findCreateTableBody(sql: string, dialect: SqlFormatDialect): { start: n
   const closing = tokens.find((token, index) => index > openingIndex && token.kind === "punctuation" && token.text === ")" && token.depth === opening.depth);
   if (!closing) return undefined;
   return { start: opening.span.end, end: closing.span.start };
+}
+
+/** Removes only the table counter from a MySQL CREATE TABLE statement. */
+export function mysqlDdlWithoutAutoIncrementValue(sql: string): string | undefined {
+  const tokens = tokenizeSqlSemantic(sql, "mysql", { mysqlDashCommentRequiresWhitespace: true, mysqlBackslashEscape: true });
+  if (tokens.some((token) => token.closed === false)) return undefined;
+  const body = findCreateTableBody(tokens);
+  if (!body) return undefined;
+
+  for (let index = 0; index < tokens.length; index += 1) {
+    const option = tokens[index]!;
+    if (option.span.start <= body.end || option.depth !== 0) continue;
+    if (option.text === ";" || (option.kind === "word" && ["partition", "as", "select"].includes(option.normalized))) break;
+    if (option.kind !== "word" || option.normalized !== "auto_increment") continue;
+    const equals = tokens[index + 1];
+    const value = tokens[index + 2];
+    if (equals?.text !== "=" || value?.kind !== "number" || !/^\d+$/.test(value.text)) continue;
+    // Only consume horizontal separation before the option, keeping newlines that end comments.
+    let start = option.span.start;
+    while (start > 0 && (sql[start - 1] === " " || sql[start - 1] === "\t")) start -= 1;
+    return sql.slice(0, start) + sql.slice(value.span.end);
+  }
+  return undefined;
 }
 
 function readColumnAlignment(line: string, lineIndex: number, dialect: SqlFormatDialect): DdlColumnAlignment | undefined {
@@ -455,7 +501,7 @@ function findColumnAttributePositions(line: string, dialect: SqlFormatDialect): 
 }
 
 export function uppercaseDdlColumnTypes(sql: string, dialect: SqlFormatDialect): string {
-  const body = findCreateTableBody(sql, dialect);
+  const body = findCreateTableBody(tokenizeSqlSemantic(sql, dialect));
   if (!body) return sql;
 
   const lines = sql.split("\n");
@@ -503,7 +549,7 @@ function alignColumnAttribute(lines: string[], columns: DdlColumnAlignment[], at
 }
 
 export function alignDdlColumnDefinitions(sql: string, dialect: SqlFormatDialect): string {
-  const body = findCreateTableBody(sql, dialect);
+  const body = findCreateTableBody(tokenizeSqlSemantic(sql, dialect));
   if (!body) return sql;
 
   const lines = sql.split("\n");
@@ -555,12 +601,19 @@ export interface DdlDisplayFormatOptions {
   includeDatabaseName: boolean;
   quoteIdentifiers: boolean;
   /**
+   * Identifier-folding dialect for removing optional quotes when
+   * `quoteIdentifiers` is false (e.g. Kingbase Oracle compatibility mode folds
+   * bare names to uppercase, #17260). Defaults to `dialect`.
+   */
+  quoteFoldingDialect?: SqlFormatDialect;
+  /**
    * Storage-clause filtering for surfaces that bake the text once (DDL viewer
    * tabs store plain SQL). The dialog and the structure editor keep it off and
    * re-filter on read instead, so toggling the preference updates them without
    * reloading the DDL.
    */
   excludeDdlStorage?: boolean;
+  compactDdlSql?: boolean;
 }
 
 /**
@@ -571,9 +624,10 @@ export interface DdlDisplayFormatOptions {
  */
 export function applyDdlDisplayPreferences(sql: string, options: DdlDisplayFormatOptions): string {
   const qualified = applyDdlDatabaseQualifier(sql, options.dialect, options.databaseType, options.includeDatabaseName, options.database, options.catalog);
-  const quoted = options.quoteIdentifiers ? qualified : omitDdlIdentifierQuotes(qualified, options.dialect);
+  const quoted = options.quoteIdentifiers ? qualified : omitDdlIdentifierQuotes(qualified, options.quoteFoldingDialect ?? options.dialect);
   const aligned = options.databaseType === "starrocks" ? formatStarRocksDdlForDisplay(quoted) : alignDdlColumnDefinitions(uppercaseDdlColumnTypes(quoted, options.dialect), options.dialect);
-  return options.excludeDdlStorage ? applyDdlStoragePreference(aligned, options.databaseType) : aligned;
+  const filtered = options.excludeDdlStorage ? applyDdlStoragePreference(aligned, options.databaseType) : aligned;
+  return options.compactDdlSql ? compactDdlSql(filtered, options.databaseType) : filtered;
 }
 
 /**
@@ -583,5 +637,6 @@ export function applyDdlDisplayPreferences(sql: string, options: DdlDisplayForma
  * result of the object DDL fetch straight through it.
  */
 export async function formatDdlForDisplay(ddl: string, options: DdlDisplayFormatOptions, formatter: Partial<SqlFormatterSettings> = DEFAULT_SQL_FORMATTER_SETTINGS): Promise<string> {
-  return applyDdlDisplayPreferences(options.databaseType === "starrocks" ? ddl : await formatSqlForDisplay(ddl, options.dialect, formatter), options);
+  const formatted = options.databaseType === "starrocks" ? await formatStarRocksViewForDisplay(ddl, formatter) : await formatSqlForDisplay(ddl, options.dialect, formatter);
+  return applyDdlDisplayPreferences(formatted, options);
 }

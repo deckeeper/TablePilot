@@ -1,5 +1,6 @@
 import { canonicalShortcutKey } from "@/lib/editor/shortcutDisplay";
 import { formatShortcut, SHORTCUT_DEFINITIONS, type ShortcutSettings } from "@/lib/editor/shortcutRegistry";
+import { MAX_QUERY_RESULT_MAX_ROWS } from "@/lib/dataGrid/queryResultRowLimit";
 import { buildSelectStarWithLimitSql, DEFAULT_SQL_SHORTCUT_SELECT_LIMIT } from "@/lib/sql/sqlDialectSelectLimit";
 import type { DatabaseType, SqlShortcutAction, SqlShortcutKind } from "@/types/database";
 import { DATABASE_TYPES } from "@/types/generated/databaseTypes";
@@ -49,7 +50,9 @@ export function resolveSqlShortcutTemplate(template: string, selectedTable: stri
 export function normalizeSqlShortcutLimit(value: unknown, fallback = DEFAULT_SQL_SHORTCUT_SELECT_LIMIT): number {
   const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
   if (!Number.isFinite(n) || n < 1) return fallback;
-  return Math.min(Math.floor(n), 100_000);
+  // Same ceiling as queryResultMaxRows: silently clamping a configured 200000 down to
+  // 100000 made the generated LIMIT ignore the user's setting (#14149).
+  return Math.min(Math.floor(n), MAX_QUERY_RESULT_MAX_ROWS);
 }
 
 export function normalizeSqlShortcutKind(value: unknown): SqlShortcutKind {
@@ -157,6 +160,22 @@ export function sqlShortcutDisplaySql(action: SqlShortcutAction, databaseType?: 
     return buildSelectStarWithLimitSql(SQL_SHORTCUT_TABLE_TOKEN, normalizeSqlShortcutLimit(action.limit), databaseType);
   }
   return resolveSqlShortcutBody(action, databaseType);
+}
+
+/**
+ * SQL shown in the settings table. A scoped action keeps its edited body under
+ * `sqlByDatabaseType[db]` while `sql` stays the fallback default, so without a
+ * database type the column would keep showing the stale default after an edit
+ * (issue #17163). Resolve against the first scoped database that has an edited
+ * body, so editing any scoped database (not only the first) updates the column.
+ */
+export function sqlShortcutListDisplaySql(action: SqlShortcutAction): string {
+  const scoped = action.databaseTypes ?? [];
+  const databaseWithBody = scoped.find((db) => {
+    const body = action.sqlByDatabaseType?.[db];
+    return body != null && body !== "";
+  });
+  return sqlShortcutDisplaySql(action, databaseWithBody ?? scoped[0]);
 }
 
 export function findSqlShortcutConflicts(actions: readonly SqlShortcutAction[], fixedShortcuts: ShortcutSettings, platform = globalThis.navigator?.platform || ""): string[] {

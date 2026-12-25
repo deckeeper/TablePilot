@@ -1,7 +1,8 @@
+import { tableReads, invalidatePendingTableReads } from "@/lib/metadata/tableMetadataReads";
 import type { ColumnInfo, DatabaseType, IndexInfo, QueryTab } from "@/types/database";
 import * as api from "@/lib/backend/api";
-import { editableRowIdentifierColumns, physicalTablePrimaryKeys } from "@/lib/table/tableEditing";
-import { loadVirtualRowIdentifier } from "@/lib/table/virtualRowIdentifier";
+import { editableRowIdentifierColumns, physicalTablePrimaryKeys, uniqueKeyModelColumns } from "@/lib/table/tableEditing";
+import { loadVirtualRowIdentifier, resolveRowIdentifierColumns } from "@/lib/table/virtualRowIdentifier";
 import { createMetadataLoadTrace, logMetadataLoadTrace, MetadataLoadCoordinator, type MetadataLoadCacheStatus, type MetadataLoadTraceLogger } from "./metadataLoadCoordinator";
 import { metadataScopeKey, metadataScopeParts, type MetadataScopeInput } from "./metadataLoadScope";
 import { metadataCacheInvalidationMatcher, MetadataResultCache, type MetadataCacheInvalidation } from "./metadataResultCache";
@@ -15,12 +16,36 @@ export interface TableMetadata {
   tableType?: string;
   catalog?: string;
   database?: string;
+  databaseType?: DatabaseType;
   columns: ColumnInfo[];
   indexes: IndexInfo[];
   primaryKeys: string[];
+  /** PostgreSQL table access method (`pg_am.amname`), probed for keyless base tables. */
+  accessMethod?: string;
   virtualPrimaryKeys?: string[];
   rowIdentityResolved?: boolean;
   cachedAt: number;
+}
+
+export type TablePreviewMetadata = Pick<TableMetadata, "columns" | "primaryKeys">;
+
+export function canPreviewOracleTable(config: { db_type: string; driver_profile?: string | null } | undefined, effectiveType: string | undefined, tableType: string, sortMode: string, where?: string, orderBy?: string): boolean {
+  return config?.db_type === "oracle" && effectiveType === "oracle" && (!config.driver_profile || config.driver_profile === "oracle") && tableType === "TABLE" && sortMode === "none" && !where && !orderBy;
+}
+
+/** Only a physical key reported by the columns is sufficient to build the
+ * first SELECT. Never publish this preview as the tab's editable metadata. */
+export function createTablePreview(databaseType: DatabaseType | undefined, isCurrent: () => boolean) {
+  let publish: (preview: TablePreviewMetadata) => void;
+  const ready = new Promise<TablePreviewMetadata>((resolve) => {
+    publish = resolve;
+  });
+  const onColumnsReady = (columns: ColumnInfo[]) => {
+    if (databaseType === "oracle" && columns.some((column) => column.resolved_table || column.resolved_schema)) return;
+    const primaryKeys = physicalTablePrimaryKeys(columns, undefined, databaseType);
+    if (primaryKeys.length > 0 && isCurrent()) publish({ columns, primaryKeys });
+  };
+  return { ready, onColumnsReady };
 }
 
 export interface TableMetadataRequest {
@@ -34,7 +59,9 @@ export interface TableMetadataRequest {
   driverProfile?: string;
   catalog?: string;
   force?: boolean;
+  exactIdentity?: boolean;
   traceLogger?: MetadataLoadTraceLogger;
+  onColumnsReady?: (columns: ColumnInfo[]) => void;
 }
 
 export interface TableMetadataLoadResult {
@@ -158,7 +185,7 @@ function bumpTableMetadataInvalidationStamp(scopeKey: string): void {
   tableMetadataInvalidationStamps.set(scopeKey, (tableMetadataInvalidationStamps.get(scopeKey) ?? 0) + 1);
 }
 
-export function tableMetadataScope(request: Pick<TableMetadataRequest, "connectionId" | "database" | "schema" | "tableName" | "tableType" | "driverProfile" | "databaseType" | "catalog" | "currentSchema">): MetadataScopeInput {
+export function tableMetadataScope(request: Pick<TableMetadataRequest, "connectionId" | "database" | "schema" | "tableName" | "tableType" | "driverProfile" | "databaseType" | "catalog" | "currentSchema" | "exactIdentity">): MetadataScopeInput {
   return {
     kind: "table-metadata",
     connectionId: request.connectionId,
@@ -167,7 +194,7 @@ export function tableMetadataScope(request: Pick<TableMetadataRequest, "connecti
     tableName: request.tableName,
     tableType: request.tableType,
     driverProfile: request.driverProfile || request.databaseType,
-    extra: request.catalog || request.currentSchema ? { catalog: request.catalog, currentSchema: request.currentSchema } : undefined,
+    extra: request.catalog || request.currentSchema || request.exactIdentity ? { catalog: request.catalog, currentSchema: request.currentSchema, ...(request.exactIdentity ? { exactIdentity: true } : {}) } : undefined,
   };
 }
 
@@ -178,13 +205,13 @@ function withVirtualRowIdentifier(metadata: TableMetadata, request: Pick<TableMe
   return { ...metadata, primaryKeys: virtualPrimaryKeys, virtualPrimaryKeys, rowIdentityResolved: true };
 }
 
-export function getCachedTableMetadata(request: Pick<TableMetadataRequest, "connectionId" | "database" | "schema" | "tableName" | "tableType" | "driverProfile" | "databaseType" | "catalog" | "currentSchema">): TableMetadataLoadResult | undefined {
+export function getCachedTableMetadata(request: Pick<TableMetadataRequest, "connectionId" | "database" | "schema" | "tableName" | "tableType" | "driverProfile" | "databaseType" | "catalog" | "currentSchema" | "exactIdentity">): TableMetadataLoadResult | undefined {
   const hit = tableMetadataCache.get(tableMetadataScope(request));
   if (!hit) return undefined;
   return { metadata: withVirtualRowIdentifier(hit.value, request), cacheStatus: hit.stale ? "stale" : "hit", ageMs: hit.ageMs };
 }
 
-export function updateCachedTableMetadataType(request: Pick<TableMetadataRequest, "connectionId" | "database" | "schema" | "tableName" | "tableType" | "driverProfile" | "databaseType" | "catalog" | "currentSchema">, tableType: string): boolean {
+export function updateCachedTableMetadataType(request: Pick<TableMetadataRequest, "connectionId" | "database" | "schema" | "tableName" | "tableType" | "driverProfile" | "databaseType" | "catalog" | "currentSchema" | "exactIdentity">, tableType: string): boolean {
   const scope = tableMetadataScope(request);
   const hit = tableMetadataCache.get(scope);
   if (!hit) return false;
@@ -192,7 +219,7 @@ export function updateCachedTableMetadataType(request: Pick<TableMetadataRequest
   return true;
 }
 
-export function getCachedTableColumns(request: Pick<TableMetadataRequest, "connectionId" | "database" | "schema" | "tableName" | "tableType" | "driverProfile" | "databaseType" | "catalog" | "currentSchema">): TableColumnsLoadResult | undefined {
+export function getCachedTableColumns(request: Pick<TableMetadataRequest, "connectionId" | "database" | "schema" | "tableName" | "tableType" | "driverProfile" | "databaseType" | "catalog" | "currentSchema" | "exactIdentity">): TableColumnsLoadResult | undefined {
   const hit = tableColumnsCache.get(tableMetadataScope(request));
   if (!hit) return undefined;
   return { columns: hit.value.columns, tableType: hit.value.tableType, cacheStatus: hit.stale ? "stale" : "hit", ageMs: hit.ageMs, cachedAt: hit.cachedAt };
@@ -248,10 +275,17 @@ export async function loadTableColumns(request: TableMetadataRequest): Promise<T
     metadata = await tableColumnsCoordinator.run(
       scope,
       async () => {
+        // The coordinator queues this callback. Invalidation can occur before
+        // it runs, so a stale read must never enter the new shared request set.
+        const stale = invalidationStampAtStart !== (tableColumnsInvalidationStamps.get(scopeKey) ?? 0);
+        if (request.force && !stale) invalidatePendingTableReads(request, "columns");
+        const source = stale ? api : tableReads;
         // Display-only loader: columns only, never index discovery.
-        const columns = request.currentSchema
-          ? await api.getColumns(request.connectionId, request.database, request.schema ?? "", request.tableName, request.catalog, undefined, request.currentSchema)
-          : await api.getColumns(request.connectionId, request.database, request.schema ?? "", request.tableName, request.catalog);
+        const columns = request.exactIdentity
+          ? await source.getColumns(request.connectionId, request.database, request.schema ?? "", request.tableName, request.catalog, undefined, undefined, true)
+          : request.currentSchema
+            ? await source.getColumns(request.connectionId, request.database, request.schema ?? "", request.tableName, request.catalog, undefined, request.currentSchema)
+            : await source.getColumns(request.connectionId, request.database, request.schema ?? "", request.tableName, request.catalog);
         const resolvedTarget = columns.find((column) => column.resolved_table);
         const resolvedSchema = (request.databaseType === "vastbase" || request.databaseType === "kingbase") && !request.schema ? columns.find((column) => column.resolved_schema)?.resolved_schema : request.schema;
         return {
@@ -290,9 +324,14 @@ export function tableMetadataToDataTabMeta(metadata: TableMetadata, overrides?: 
     database: metadata.database,
     columns: metadata.columns,
     primaryKeys: metadata.primaryKeys,
+    ...(metadata.accessMethod ? { accessMethod: metadata.accessMethod } : {}),
     ...(metadata.virtualPrimaryKeys?.length ? { virtualPrimaryKeys: metadata.virtualPrimaryKeys } : {}),
-    physicalPrimaryKeys: physicalTablePrimaryKeys(metadata.columns, metadata.indexes),
+    physicalPrimaryKeys: physicalTablePrimaryKeys(metadata.columns, metadata.indexes, metadata.databaseType),
   };
+}
+
+function readIndexes(request: TableMetadataRequest, source: Pick<typeof api, "listIndexes">) {
+  return request.exactIdentity ? source.listIndexes(request.connectionId, request.database, request.schema ?? "", request.tableName, request.catalog, true) : source.listIndexes(request.connectionId, request.database, request.schema || request.currentSchema || "", request.tableName, request.catalog);
 }
 
 export async function loadTableIndexes(request: TableMetadataRequest): Promise<IndexInfo[]> {
@@ -306,13 +345,97 @@ export async function loadTableIndexes(request: TableMetadataRequest): Promise<I
     if (!oldestKey) break;
     tableIndexesLoads.delete(oldestKey);
   }
-  const promise = api.listIndexes(request.connectionId, request.database, request.schema || request.currentSchema || "", request.tableName, request.catalog);
+  if (request.force) invalidatePendingTableReads(request, "indexes");
+  const promise = readIndexes(request, tableReads);
   const entry = { parts: metadataScopeParts(scope), promise, expiresAt: Date.now() + TABLE_METADATA_CACHE_TTL_MS };
   tableIndexesLoads.set(scopeKey, entry);
   void promise.catch(() => {
     if (tableIndexesLoads.get(scopeKey) === entry) tableIndexesLoads.delete(scopeKey);
   });
   return promise;
+}
+
+function tableMetadataFromFacets(request: TableMetadataRequest, columnsResult: TableColumnsLoadResult, indexes: IndexInfo[], rowIdentityResolved: boolean): TableMetadata {
+  let columns = columnsResult.columns;
+  const resolveReportedSchema = (request.databaseType === "vastbase" || request.databaseType === "kingbase") && !request.schema;
+  const resolvedSchema = resolveReportedSchema ? columns.find((column) => column.resolved_schema)?.resolved_schema : request.schema;
+  let primaryKeys = editableRowIdentifierColumns(request.databaseType as DatabaseType, columns, indexes, columnsResult.tableType);
+  // UNIQUE KEY models use is_unique here; rewriting is_primary_key would also
+  // change CREATE/DDL, transfer, data generation and cached column consumers.
+  const keyColumns = uniqueKeyModelColumns(request.databaseType as DatabaseType, indexes);
+  if (keyColumns.size > 0) {
+    if (primaryKeys.length === 0) primaryKeys = columns.filter((column) => keyColumns.has(column.name.toLowerCase())).map((column) => column.name);
+    columns = columns.map((column) => (keyColumns.has(column.name.toLowerCase()) && !column.is_unique ? { ...column, is_unique: true } : column));
+  }
+  return {
+    schema: resolvedSchema || undefined,
+    tableName: request.tableName,
+    tableType: columnsResult.tableType,
+    catalog: request.catalog,
+    database: request.database,
+    databaseType: request.databaseType as DatabaseType,
+    columns,
+    indexes,
+    primaryKeys,
+    rowIdentityResolved: rowIdentityResolved && columns.length > 0,
+    cachedAt: columnsResult.cachedAt,
+  };
+}
+
+function quoteMetadataSqlLiteral(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+/**
+ * Row identity depends on both pg_class.relkind and pg_am.amname. A foreign
+ * table cannot provide the heap tuple locator, even when the tree reports a
+ * generic TABLE type. Unqualified names must follow the session search path.
+ */
+export function postgresRelationProbeSql(schema: string | undefined, tableName: string): string {
+  const schemaPredicate = schema ? `n.nspname = ${quoteMetadataSqlLiteral(schema)}` : "pg_catalog.pg_table_is_visible(c.oid)";
+  return `SELECT am.amname, c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam WHERE ${schemaPredicate} AND c.relname = ${quoteMetadataSqlLiteral(tableName)} AND c.relkind IN ('r', 'p', 'f', 'v', 'm')`;
+}
+
+async function withPostgresRelationMetadata(request: TableMetadataRequest, metadata: TableMetadata, read?: <T>(request: () => Promise<T>) => Promise<T>): Promise<TableMetadata> {
+  if (request.databaseType !== "postgres" || metadata.primaryKeys.length > 0 || metadata.columns.length === 0) return metadata;
+  const typeHint = metadata.tableType?.trim().toUpperCase();
+  if (typeHint && typeHint !== "TABLE" && typeHint !== "BASE TABLE") return metadata;
+  try {
+    const schema = metadata.schema || request.schema || request.currentSchema;
+    const sql = postgresRelationProbeSql(schema, metadata.tableName);
+    const run = () => api.executeQuery(request.connectionId, request.database, sql, schema, undefined, { maxRows: 1, pageSize: 1 });
+    const result = read ? await read(run) : await run();
+    const row = !result?.execution_error ? result?.rows[0] : undefined;
+    if (!row) return metadata;
+    const [amname, relkind] = row;
+    const accessMethod = typeof amname === "string" ? amname.trim() : "";
+    switch (relkind) {
+      case "r":
+      case "p":
+        return { ...metadata, tableType: metadata.tableType?.trim() || "BASE TABLE", ...(accessMethod ? { accessMethod } : {}) };
+      case "f":
+        return { ...metadata, tableType: "FOREIGN TABLE" };
+      case "v":
+        return { ...metadata, tableType: "VIEW" };
+      case "m":
+        return { ...metadata, tableType: "MATERIALIZED_VIEW" };
+      default:
+        return metadata;
+    }
+  } catch {
+    // Retain the caller's metadata when the catalog cannot be read.
+    return metadata;
+  }
+}
+
+export async function loadTableMetadataForExport(request: TableMetadataRequest, read: <T>(request: () => Promise<T>) => Promise<T>, capturedVirtualPrimaryKeys: readonly string[] = []): Promise<TableMetadata> {
+  const columnsResult = await read(() => loadTableColumns({ ...request, force: true }));
+  const resolvedTarget = columnsResult.columns.find((column) => column.resolved_table);
+  const indexRequest = { ...request, force: true, schema: resolvedTarget?.resolved_schema ?? (columnsResult.schema || request.schema || request.currentSchema), tableName: resolvedTarget?.resolved_table ?? request.tableName };
+  const indexes = columnsResult.columns.length ? await read(() => loadTableIndexes(indexRequest)) : [];
+  const metadata = await withPostgresRelationMetadata(request, tableMetadataFromFacets(request, columnsResult, indexes, true), read);
+  const virtualPrimaryKeys = metadata.primaryKeys.length ? [] : (resolveRowIdentifierColumns(capturedVirtualPrimaryKeys, metadata.columns) ?? []);
+  return virtualPrimaryKeys.length ? { ...metadata, primaryKeys: virtualPrimaryKeys, virtualPrimaryKeys } : metadata;
 }
 
 export async function loadTableMetadata(request: TableMetadataRequest): Promise<TableMetadataLoadResult> {
@@ -341,7 +464,10 @@ export async function loadTableMetadata(request: TableMetadataRequest): Promise<
     // follows — otherwise a follower could dedupe against a stale column load
     // that invalidation was too early to clear. Concurrent display-only column
     // requests dedupe against this same coordinator entry.
-    const columnsPromise = loadTableColumns(request);
+    const columnsPromise = loadTableColumns(request).then((result) => {
+      request.onColumnsReady?.(result.columns);
+      return result;
+    });
     metadata = await tableMetadataCoordinator.run(
       scope,
       async () => {
@@ -354,27 +480,17 @@ export async function loadTableMetadata(request: TableMetadataRequest): Promise<
           rowIdentityResolved = false;
           return [];
         };
-        const indexesPromise = resolveReportedSchema || resolveSynonymTarget ? undefined : loadTableIndexes(request).catch(() => undefined);
+        // Synonym discovery may finish after the initiating table was invalidated.
+        const indexesFor = (target: TableMetadataRequest) => (invalidationStampAtStart === (tableMetadataInvalidationStamps.get(scopeKey) ?? 0) ? loadTableIndexes(target) : readIndexes(target, api));
+        const indexesPromise = resolveReportedSchema || resolveSynonymTarget ? undefined : indexesFor(request).catch(() => undefined);
         const columnsResult = await columnsPromise;
         const columns = columnsResult.columns;
         const resolvedTarget = columns.find((column) => column.resolved_table);
         const resolvedSchema = resolveReportedSchema ? columns.find((column) => column.resolved_schema)?.resolved_schema : request.schema;
         const indexRequest = { ...request, schema: resolvedTarget?.resolved_schema ?? (resolvedSchema || request.currentSchema), tableName: resolvedTarget?.resolved_table ?? request.tableName };
-        const loadedIndexes = columns.length > 0 ? await ((!resolvedTarget && indexesPromise) || loadTableIndexes(indexRequest).catch(() => undefined)) : [];
+        const loadedIndexes = columns.length > 0 ? await ((!resolvedTarget && indexesPromise) || indexesFor(indexRequest).catch(() => undefined)) : [];
         const indexes = loadedIndexes ?? indexFailure();
-        const primaryKeys = editableRowIdentifierColumns(request.databaseType as DatabaseType, columns, indexes, columnsResult.tableType);
-        return {
-          schema: resolvedSchema || undefined,
-          tableName: request.tableName,
-          tableType: columnsResult.tableType,
-          catalog: request.catalog,
-          database: request.database,
-          columns,
-          indexes,
-          primaryKeys,
-          rowIdentityResolved: rowIdentityResolved && columns.length > 0,
-          cachedAt: columnsResult.cachedAt,
-        };
+        return withPostgresRelationMetadata(request, tableMetadataFromFacets(request, columnsResult, indexes, rowIdentityResolved));
       },
       { force: request.force, kind: scope.kind },
     );
@@ -395,6 +511,7 @@ export async function loadTableMetadata(request: TableMetadataRequest): Promise<
 }
 
 export function invalidateTableMetadataCache(match: MetadataCacheInvalidation): number {
+  invalidatePendingTableReads(match);
   // 只处理匹配失效条件的在途 scope，不波及其他表/连接的在途去重与缓存写入：
   // 1) bump 该 scope 的失效代数——跨边界的旧加载完成后不得写缓存；
   // 2) 甩掉该 scope 的在途登记——否则失效后启动的 non-force 调用会加入
@@ -424,6 +541,7 @@ export function invalidateTableMetadataCache(match: MetadataCacheInvalidation): 
 }
 
 export function clearTableMetadataCache(): void {
+  invalidatePendingTableReads({});
   for (const scopeKey of inFlightTableMetadataScopes.keys()) {
     bumpTableMetadataInvalidationStamp(scopeKey);
   }

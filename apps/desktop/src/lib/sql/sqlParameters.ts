@@ -1,5 +1,9 @@
 import type { DatabaseType } from "@/types/database";
 import { collectSqlDatabaseLinkStarts } from "@/lib/sql/sqlDatabaseLinks";
+import { isSqlKeyword } from "@/lib/sql/sqlNavigation";
+import { readSqlBracedParameterAt as readSqlBracedParameterCore } from "@/lib/sql/sqlBracedParameter";
+import { isOracleSubstitutionDatabase } from "@/lib/sql/sqlVariableSyntax";
+import { tokenizeSqlSemantic } from "@/lib/sql/semantic/tokens";
 
 export type SqlParameterValueKind = "string" | "number" | "boolean" | "null" | "raw";
 
@@ -8,7 +12,7 @@ export interface SqlParameterInput {
   value: string;
 }
 
-export type SqlParameterSyntax = "positional" | "named" | "shell" | "mybatis" | "sqlserver";
+export type SqlParameterSyntax = "positional" | "named" | "shell" | "bracketed-shell" | "mybatis" | "sqlserver" | "substitution";
 
 export interface SqlParameterDescriptor {
   key: string;
@@ -54,12 +58,17 @@ interface DuckDbStructLiteralContext {
 type ComplexTypeDeclarationKind = "struct" | "variant";
 type TriggerPseudoRecordName = "new" | "old" | "parent" | "eventinfo";
 
+export type SqlStatementSyntaxDialect = "mysql" | "postgres" | "sqlserver" | "oracle" | "clickhouse" | "soql";
+
 export interface SqlParameterOptions {
   databaseType?: DatabaseType;
   /** Database-level compatibility mode, for example openGauss A/B/C/PG. */
   compatibilityMode?: string;
+  /** The editor syntax dialect used when databaseType is a generic JDBC connection. */
+  syntaxDialect?: SqlStatementSyntaxDialect;
   // Which placeholder syntaxes are recognized. Undefined enables all of them.
   enabledSyntaxes?: readonly SqlParameterSyntax[];
+  preserveQuotedBracedParameters?: boolean;
 }
 
 const PARAMETER_NAME_RE = /^[\p{L}_][\p{L}\p{N}_]*(?:\.[\p{L}_][\p{L}\p{N}_]*)*$/u;
@@ -69,6 +78,34 @@ const SQL_SERVER_TEMP_TABLE_CONTEXT_KEYWORDS = new Set(["table", "from", "join",
 const MYSQL_ROUTINE_LABEL_STATEMENTS = new Set(["begin", "loop", "while", "repeat"]);
 const MYSQL_ROUTINE_LABEL_CONTEXTS = new Set(["begin", "then", "else", "do", "loop", "repeat"]);
 const MYSQL_ROUTINE_LABEL_RE = /(?:`(?:``|[^`])+`|[\p{L}_][\p{L}\p{N}_]*)$/u;
+const MYSQL_ROUTINE_BODY_STATEMENTS = new Set(["begin", "return", "select", "set", "insert", "update", "delete", "replace", "call", "if", "case", "loop", "while", "repeat", "declare", "do", "leave", "iterate", "signal", "resignal", "get", "fetch"]);
+// These header words cannot be unquoted stored-program labels.
+const MYSQL_ROUTINE_HEADER_KEYWORDS = new Set([
+  "comment",
+  "language",
+  "contains",
+  "no",
+  "reads",
+  "modifies",
+  "not",
+  "deterministic",
+  "sql",
+  "charset",
+  "character",
+  "collate",
+  "binary",
+  "ascii",
+  "unicode",
+  "byte",
+  "signed",
+  "unsigned",
+  "zerofill",
+  "precision",
+  "varying",
+  "char",
+  "varchar",
+  "varbinary",
+]);
 const POSTGRES_QUESTION_PARAMETER_PREFIX_KEYWORDS = new Set([
   "all",
   "and",
@@ -153,20 +190,37 @@ const POSTGRES_QUESTION_OPERATOR_TRAILING_KEYWORDS = new Set([
 ]);
 
 export function readSqlBracedParameterAt(sql: string, start: number, options?: SqlParameterOptions): SqlBracedParameter | null {
-  const open = sql.slice(start, start + 2);
-  const syntax: SqlParameterSyntax | null = open === "${" ? "shell" : open === "#{" ? "mybatis" : null;
-  if (!syntax || (options?.enabledSyntaxes && !options.enabledSyntaxes.includes(syntax))) return null;
-
-  const closeBrace = sql.indexOf("}", start + 2);
-  if (closeBrace === -1) return null;
-  const name = sql.slice(start + 2, closeBrace).trim();
-  if (!PARAMETER_NAME_RE.test(name)) return null;
-
-  return { key: name, name, syntax, token: sql.slice(start, closeBrace + 1), start, end: closeBrace + 1 };
+  return readSqlBracedParameterCore(sql, start, options);
 }
 
 export function extractSqlParameters(sql: string, options?: SqlParameterOptions): string[] {
   return extractSqlParameterDescriptors(sql, options).map((descriptor) => descriptor.key);
+}
+
+function hasMyBatisParameter(occurrences: ParameterOccurrence[]): boolean {
+  return occurrences.some((occurrence) => occurrence.syntax === "mybatis");
+}
+
+/** Analyze client-side scalar parameters as values, keeping source offsets intact. */
+export function maskSqlParametersForAnalysis(sql: string, options?: SqlParameterOptions): string {
+  let from = 0;
+  const parts: string[] = [];
+  const occurrences = findSqlParameterOccurrences(sql, options);
+  for (const { start, end, replacement } of occurrences) {
+    if (replacement) continue;
+    parts.push(sql.slice(from, start), "0", sql.slice(start + 1, end).replace(/[^\r\n]/g, " "));
+    from = end;
+  }
+  const masked = from ? parts.join("") + sql.slice(from) : sql;
+  return hasMyBatisParameter(occurrences) ? normalizeXmlComparisonsForAnalysis(masked, options?.databaseType) : masked;
+}
+
+export function sqlParameterAnalysisRanges(sql: string, options?: SqlParameterOptions): Array<{ from: number; to: number }> {
+  // Quoted interpolation is already valid SQL. MyBatis XML blocks need their
+  // own structural analysis rather than replacement with a scalar value.
+  return findSqlParameterOccurrences(sql, options)
+    .filter((occurrence) => !occurrence.replacement)
+    .map(({ start, end }) => ({ from: start, to: end }));
 }
 
 export function extractSqlParameterDescriptors(sql: string, options?: SqlParameterOptions): SqlParameterDescriptor[] {
@@ -204,10 +258,18 @@ export function extractSqlParameterDescriptors(sql: string, options?: SqlParamet
   return descriptors;
 }
 
+export function hasQuotedBracedSqlParameters(sql: string, options?: SqlParameterOptions): boolean {
+  return findSqlParameterOccurrences(sql, options).some((occurrence) => {
+    const body = occurrence.foreach?.body ?? occurrence.where?.body;
+    if (body) return hasQuotedBracedSqlParameters(body, options);
+    return (occurrence.syntax === "mybatis" || occurrence.syntax === "shell") && (occurrence.replacement === "quoted-string" || occurrence.replacement === "string-fragment");
+  });
+}
+
 export function substituteSqlParameters(sql: string, values: Record<string, SqlParameterInput>, options?: SqlParameterOptions): string {
   const occurrences = findSqlParameterOccurrences(sql, options);
   if (!occurrences.length) return sql;
-  const decodeMyBatisEntities = occurrences.some((occurrence) => occurrence.syntax === "mybatis");
+  const decodeMyBatisEntities = hasMyBatisParameter(occurrences);
 
   let result = "";
   let cursor = 0;
@@ -233,7 +295,9 @@ export function substituteSqlParameters(sql: string, values: Record<string, SqlP
     }
     // Embedded placeholders stay inside the surrounding SQL string, so their value
     // must be escaped as text instead of being wrapped in a second SQL literal.
-    result += occurrence.replacement === "string-fragment" ? sqlParameterStringFragment(input) : occurrence.replacement === "quoted-string" ? sqlParameterQuotedString(input) : sqlParameterLiteral(input);
+    const literal = occurrence.replacement === "string-fragment" ? sqlParameterStringFragment(input) : occurrence.replacement === "quoted-string" ? sqlParameterQuotedString(input) : sqlParameterLiteral(input);
+    if (needsAtComparisonSeparator(sql, occurrence, literal, input.kind)) result += " ";
+    result += literal;
     cursor = occurrence.end;
   }
   result += sql.slice(cursor);
@@ -315,7 +379,17 @@ function unquoteListValue(value: string): string {
   }
 }
 
-function decodeMyBatisXmlComparisonEntities(sql: string, databaseType?: DatabaseType): string {
+/** Normalize only the analysis copy. Keep all subsequent UTF-16 offsets intact. */
+export function normalizeXmlComparisonsForAnalysis(sql: string, databaseType?: DatabaseType): string {
+  if (!sql.includes("&lt;") && !sql.includes("&gt;")) return sql;
+  return decodeMyBatisXmlComparisonEntities(sql, databaseType, true);
+}
+
+function xmlComparisonAt(sql: string, offset: number): string {
+  return sql.startsWith("&lt;", offset) ? "<" : sql.startsWith("&gt;", offset) ? ">" : "";
+}
+
+function decodeMyBatisXmlComparisonEntities(sql: string, databaseType?: DatabaseType, preserveOffsets = false): string {
   let result = "";
   let cursor = 0;
   let i = 0;
@@ -353,10 +427,24 @@ function decodeMyBatisXmlComparisonEntities(sql: string, databaseType?: Database
       }
     }
 
-    const replacement = sql.startsWith("&lt;", i) ? "<" : sql.startsWith("&gt;", i) ? ">" : "";
-    if (replacement) {
-      result += sql.slice(cursor, i) + replacement;
+    let operator = xmlComparisonAt(sql, i);
+    if (operator) {
+      const start = i;
       i += 4;
+      if (preserveOffsets) {
+        // Pad after the complete operator so <=, <>, and <=> stay contiguous.
+        while (i < sql.length) {
+          const nextEntity = xmlComparisonAt(sql, i);
+          if (nextEntity) {
+            operator += nextEntity;
+            i += 4;
+          } else if (sql[i] === "=" || sql[i] === "<" || sql[i] === ">") {
+            operator += sql[i++];
+          } else break;
+        }
+        operator = operator.padEnd(i - start);
+      }
+      result += sql.slice(cursor, start) + operator;
       cursor = i;
       continue;
     }
@@ -381,7 +469,15 @@ function findSqlParameterOccurrences(sql: string, options?: SqlParameterOptions)
   const nativeSqlServerParameters = collectNativeSqlServerParameters(sql, databaseType);
   const supportsNamedParameters = databaseType !== "saphana" && databaseType !== "neo4j" && databaseType !== "nebula";
   const enabledSyntaxes = options?.enabledSyntaxes ? new Set(options.enabledSyntaxes) : null;
-  const isSyntaxEnabled = (syntax: SqlParameterSyntax) => !enabledSyntaxes || enabledSyntaxes.has(syntax);
+  const isSyntaxEnabled = (syntax: SqlParameterSyntax) => {
+    if (enabledSyntaxes) return enabledSyntaxes.has(syntax);
+    if (syntax === "substitution") {
+      return isOracleSubstitutionDatabase(databaseType, options?.compatibilityMode);
+    }
+    return true;
+  };
+  const sqlServerModuleRanges = databaseType === "sqlserver" && isSyntaxEnabled("sqlserver") ? collectSqlServerModuleBatchRanges(sql) : [];
+  let sqlServerModuleIndex = 0;
   const databaseLinkStarts = isSyntaxEnabled("sqlserver") ? collectSqlDatabaseLinkStarts(sql, databaseType) : new Set<number>();
   const complexTypeFieldSeparators = supportsNamedParameters && isSyntaxEnabled("named") ? collectComplexTypeFieldSeparators(sql, databaseType) : new Set<number>();
   const duckDbStructFieldSeparators = supportsNamedParameters && isSyntaxEnabled("named") && databaseType === "duckdb" ? collectDuckDbStructFieldSeparators(sql) : new Set<number>();
@@ -439,16 +535,25 @@ function findSqlParameterOccurrences(sql: string, options?: SqlParameterOptions)
     }
 
     if (ch === "'" || ch === '"') {
-      const quoted = tryReadQuotedBracedPlaceholder(sql, i, ch, isSyntaxEnabled);
+      const preserveBraces = ch === "'" && options?.preserveQuotedBracedParameters;
+      const quoted = preserveBraces ? null : tryReadQuotedBracedPlaceholder(sql, i, ch, isSyntaxEnabled);
       if (quoted) {
         occurrences.push(quoted);
         i = quoted.end;
         continue;
       }
+      if (ch === "'" && isSyntaxEnabled("substitution")) {
+        const quotedSubstitution = tryReadQuotedSubstitutionPlaceholder(sql, i, databaseType);
+        if (quotedSubstitution) {
+          occurrences.push(quotedSubstitution);
+          i = quotedSubstitution.end;
+          continue;
+        }
+      }
       const quotedEnd = skipQuoted(sql, i, ch, databaseType);
       // Double quotes can delimit identifiers, so only ordinary single-quoted
       // values opt into embedded interpolation.
-      if (ch === "'" && !hasSqlStringLiteralPrefix(sql, i)) {
+      if (ch === "'" && !preserveBraces && !hasSqlStringLiteralPrefix(sql, i)) {
         occurrences.push(...collectEmbeddedQuotedBracedPlaceholders(sql, i + 1, quotedEnd, isSyntaxEnabled));
       }
       i = quotedEnd;
@@ -469,6 +574,22 @@ function findSqlParameterOccurrences(sql: string, options?: SqlParameterOptions)
       continue;
     }
     if (ch === "[") {
+      if (isSyntaxEnabled("bracketed-shell") && sql.startsWith("${", i + 1)) {
+        const bracketed = tryReadBracketedShellPlaceholder(sql, i);
+        if (bracketed) {
+          occurrences.push(bracketed);
+          i = bracketed.end;
+          continue;
+        }
+        // A failed bracketed-shell candidate must never swallow characters:
+        // treat "[" as a plain character so the inner `${...}` is still picked
+        // up by the shell branch below. Postgres keeps its array-bracket
+        // tracking so `:` slice handling stays intact.
+        if (databaseType !== "postgres") {
+          i += 1;
+          continue;
+        }
+      }
       if (databaseType === "postgres") {
         postgresBracketStack.push({
           constructor: isPostgresArrayConstructorBracket(sql, i, postgresBracketStack[postgresBracketStack.length - 1]?.constructor ?? false),
@@ -541,9 +662,11 @@ function findSqlParameterOccurrences(sql: string, options?: SqlParameterOptions)
       i = skipLine(sql, i + 1);
       continue;
     }
-    if (ch === "@" && isSyntaxEnabled("sqlserver")) {
+    if (ch === "@" && isSyntaxEnabled("sqlserver") && !isEmbeddedAtAssignment(sql, i, nativeSqlServerParameters.setTargetStarts)) {
       const name = readParameterName(sql, i + 1);
-      if (name && next !== "@" && sql[i - 1] !== "@" && !databaseLinkStarts.has(i) && !isJdbcxMcpScopedPackage(sql, i, i + 1 + name.length) && !nativeSqlServerParameters.declared.has(name.toLowerCase()) && !nativeSqlServerParameters.ignoredStarts.has(i)) {
+      while (sqlServerModuleIndex < sqlServerModuleRanges.length && i >= sqlServerModuleRanges[sqlServerModuleIndex].to) sqlServerModuleIndex += 1;
+      const insideSqlServerModule = sqlServerModuleIndex < sqlServerModuleRanges.length && i >= sqlServerModuleRanges[sqlServerModuleIndex].from;
+      if (name && next !== "@" && sql[i - 1] !== "@" && !insideSqlServerModule && !databaseLinkStarts.has(i) && !isJdbcxMcpScopedPackage(sql, i, i + 1 + name.length) && !nativeSqlServerParameters.declared.has(name.toLowerCase()) && !nativeSqlServerParameters.ignoredStarts.has(i)) {
         occurrences.push({
           key: name,
           name,
@@ -553,6 +676,14 @@ function findSqlParameterOccurrences(sql: string, options?: SqlParameterOptions)
           end: i + 1 + name.length,
         });
         i += 1 + name.length;
+        continue;
+      }
+    }
+    if (ch === "&" && isSyntaxEnabled("substitution")) {
+      const occurrence = readSubstitutionParameterOccurrence(sql, i);
+      if (occurrence) {
+        occurrences.push(occurrence);
+        i = occurrence.end;
         continue;
       }
     }
@@ -570,6 +701,41 @@ function findSqlParameterOccurrences(sql: string, options?: SqlParameterOptions)
   return occurrences;
 }
 
+/** Procedural modules own their entire GO-delimited batch, including undeclared native variables. */
+function collectSqlServerModuleBatchRanges(sql: string): Array<{ from: number; to: number }> {
+  if (!/\b(?:create|alter)\b/i.test(sql)) return [];
+  const tokens = tokenizeSqlSemantic(sql, "sqlserver").filter((token) => token.kind !== "comment");
+  const ranges: Array<{ from: number; to: number }> = [];
+  let batchStart = 0;
+  const finishBatch = (end: number, to: number) => {
+    if (batchStart >= end) return;
+    const first = tokens[batchStart].normalized;
+    if (first !== "create" && first !== "alter") return;
+    let kindIndex = batchStart + 1;
+    if (first === "create" && tokens[kindIndex]?.normalized === "or" && tokens[kindIndex + 1]?.normalized === "alter") kindIndex += 2;
+    if (kindIndex < end && ["proc", "procedure", "function", "trigger"].includes(tokens[kindIndex].normalized)) ranges.push({ from: tokens[batchStart].span.start, to });
+  };
+
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token.kind !== "word" || token.normalized !== "go") continue;
+    if (index > 0 && !/[\r\n]/.test(sql.slice(tokens[index - 1].span.end, token.span.start))) continue;
+    let nextIndex = index + 1;
+    let separatorEnd = token.span.end;
+    const count = tokens[nextIndex];
+    if (count?.kind === "number" && !/[\r\n]/.test(sql.slice(token.span.end, count.span.start)) && /^\d+$/.test(count.text)) {
+      nextIndex += 1;
+      separatorEnd = count.span.end;
+    }
+    if (tokens[nextIndex] && !/[\r\n]/.test(sql.slice(separatorEnd, tokens[nextIndex].span.start))) continue;
+    finishBatch(index, token.span.start);
+    batchStart = nextIndex;
+    index = nextIndex - 1;
+  }
+  finishBatch(tokens.length, sql.length);
+  return ranges;
+}
+
 function isMysqlRoutineLabelSeparator(sql: string, colonIndex: number, followingName: string, databaseType?: DatabaseType): boolean {
   if (databaseType !== "mysql" || !MYSQL_ROUTINE_LABEL_STATEMENTS.has(followingName.toLowerCase())) return false;
 
@@ -577,7 +743,37 @@ function isMysqlRoutineLabelSeparator(sql: string, colonIndex: number, following
   if (!label) return false;
   const labelStart = colonIndex - label[0].length;
   const prefix = sql.slice(0, labelStart).trimEnd();
-  return prefix.length === 0 || prefix.endsWith(";") || MYSQL_ROUTINE_LABEL_CONTEXTS.has(previousKeyword(sql, labelStart));
+  if (prefix.length === 0 || prefix.endsWith(";") || MYSQL_ROUTINE_LABEL_CONTEXTS.has(previousKeyword(sql, labelStart))) return true;
+  const labelName = label[0].toLowerCase();
+  return !MYSQL_ROUTINE_BODY_STATEMENTS.has(labelName) && isMysqlRoutineHeader(prefix, labelName);
+}
+
+function isMysqlRoutineHeader(sql: string, labelName: string): boolean {
+  if (MYSQL_ROUTINE_HEADER_KEYWORDS.has(labelName)) return false;
+  const tokens = tokenizeSqlSemantic(sql, "mysql", { mysqlBackslashEscape: true, mysqlDoubleQuoteIsString: true }).filter((token) => token.kind !== "comment");
+  let start = tokens.length - 1;
+  while (start >= 0 && tokens[start].text !== ";" && !(tokens[start].kind === "word" && tokens[start].normalized === "create")) start -= 1;
+  if (start < 0 || tokens[start].normalized !== "create") return false;
+
+  const header = tokens.slice(start + 1);
+  const routineIndex = header.findIndex((token) => token.kind === "word" && token.depth === 0 && (token.normalized === "procedure" || token.normalized === "function"));
+  if (routineIndex < 0 || (routineIndex !== 0 && header[0]?.normalized !== "definer")) return false;
+  const parameterStart = header.findIndex((token, index) => index > routineIndex && token.text === "(");
+  if (parameterStart < 0) return false;
+  const parameterEnd = header.findIndex((token, index) => index > parameterStart && token.text === ")" && token.depth === 0);
+  if (parameterEnd < 0) return false;
+
+  // The outer label follows the signature and optional routine characteristics,
+  // before any body statement. Quoted names/comments must not change that context.
+  // The word after RETURNS is a data type, which can itself be SET.
+  const characteristics = header.slice(parameterEnd + 1);
+  // RETURNS and SECURITY can be labels, except where the header expects their values.
+  if (labelName === "returns" && header[routineIndex].normalized === "function" && !characteristics.some((token) => token.kind === "word" && token.depth === 0 && token.normalized === "returns")) return false;
+  const lastKeyword = characteristics[characteristics.length - 1]?.normalized;
+  const previousKeyword = characteristics[characteristics.length - 2]?.normalized;
+  if (lastKeyword === "returns" || lastKeyword === "charset" || lastKeyword === "collate" || (lastKeyword === "security" && previousKeyword === "sql")) return false;
+  if (lastKeyword === "sql" && !["language", "no", "contains"].includes(previousKeyword ?? "")) return false;
+  return !characteristics.some((token, index) => token.kind === "word" && token.depth === 0 && MYSQL_ROUTINE_BODY_STATEMENTS.has(token.normalized) && characteristics[index - 1]?.normalized !== "returns");
 }
 
 function readMyBatisForeachAt(sql: string, start: number, databaseType?: DatabaseType): { collection: string; render: MyBatisForeach; end: number } | null {
@@ -1219,9 +1415,10 @@ function skipSqlWhitespaceAndComments(sql: string, start: number): number {
   return i;
 }
 
-function collectNativeSqlServerParameters(sql: string, databaseType?: DatabaseType): { declared: Set<string>; ignoredStarts: Set<number> } {
+function collectNativeSqlServerParameters(sql: string, databaseType?: DatabaseType): { declared: Set<string>; ignoredStarts: Set<number>; setTargetStarts: Set<number> } {
   const declared = new Set<string>();
   const ignoredStarts = new Set<number>();
+  const setTargetStarts = new Set<number>();
   let i = 0;
   let dollarQuoteEnd = "";
 
@@ -1264,22 +1461,22 @@ function collectNativeSqlServerParameters(sql: string, databaseType?: DatabaseTy
       i = skipLine(sql, i + 1);
       continue;
     }
-    if (matchesWord(sql, i, "declare")) {
+    if (matchesVariableStatement(sql, i, "declare", setTargetStarts)) {
       i = collectDeclareStatementVariables(sql, i + "declare".length, declared, databaseType);
       continue;
     }
-    if (matchesWord(sql, i, "set")) {
-      i = collectSetStatementVariables(sql, i + "set".length, declared, databaseType);
+    if (matchesVariableStatement(sql, i, "set", setTargetStarts)) {
+      i = collectSetStatementVariables(sql, i + "set".length, declared, setTargetStarts, databaseType);
       continue;
     }
-    if (matchesWord(sql, i, "select")) {
+    if (matchesVariableStatement(sql, i, "select", setTargetStarts)) {
       i = collectSelectAssignmentVariables(sql, i + "select".length, declared, databaseType);
       continue;
     }
     if (matchesWord(sql, i, "get")) {
       const diagnosticsEnd = readGetDiagnosticsEnd(sql, i);
       if (diagnosticsEnd !== null) {
-        i = collectSetStatementVariables(sql, diagnosticsEnd, declared, databaseType);
+        i = collectSetStatementVariables(sql, diagnosticsEnd, declared, setTargetStarts, databaseType, "diagnostics");
         continue;
       }
     }
@@ -1294,7 +1491,7 @@ function collectNativeSqlServerParameters(sql: string, databaseType?: DatabaseTy
     i += 1;
   }
 
-  return { declared, ignoredStarts };
+  return { declared, ignoredStarts, setTargetStarts };
 }
 
 function collectDeclareStatementVariables(sql: string, start: number, declared: Set<string>, databaseType?: DatabaseType): number {
@@ -1337,13 +1534,27 @@ function collectDeclareStatementVariables(sql: string, start: number, declared: 
   return i;
 }
 
-function collectSetStatementVariables(sql: string, start: number, declared: Set<string>, databaseType?: DatabaseType): number {
+function collectSetStatementVariables(sql: string, start: number, declared: Set<string>, setTargetStarts: Set<number>, databaseType?: DatabaseType, statement: "set" | "diagnostics" = "set"): number {
   let i = start;
+  let depth = 0;
+  let expectTarget = true;
   while (i < sql.length) {
+    const beforeTrivia = i;
+    i = skipSqlWhitespaceAndComments(sql, i);
+    if (i >= sql.length) break;
     const ch = sql[i];
     const next = sql[i + 1];
     if (ch === ";") return i + 1;
-    if (isLineStatementStart(sql, i) && isSqlStatementKeyword(sql, i)) return i;
+    // SQL Server statements may be separated only by whitespace or comments.
+    // IF(...) can be part of the current assignment expression.
+    if (depth === 0 && i > beforeTrivia && (matchesWord(sql, i, "declare") || (isSqlStatementKeyword(sql, i) && !matchesWord(sql, i, "if")))) return i;
+
+    // SET accepts a target at the start of each top-level item. Elsewhere
+    // @id=1 can be a comparison in a value expression or an UPDATE filter.
+    // GET DIAGNOSTICS can also introduce targets after CONDITION n.
+    const allowEquals = expectTarget || statement === "diagnostics";
+    if (expectTarget && statement === "set") setTargetStarts.add(ch === "@" ? i + 1 : i);
+    expectTarget = depth === 0 && ch === ",";
     if (ch === "'" || ch === '"' || ch === "`") {
       i = skipQuoted(sql, i, ch);
       continue;
@@ -1352,21 +1563,11 @@ function collectSetStatementVariables(sql: string, start: number, declared: Set<
       i = skipBracketIdentifier(sql, i, databaseType);
       continue;
     }
-    if (ch === "-" && next === "-") {
-      i = skipLine(sql, i + 2);
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i = skipBlockComment(sql, i + 2);
-      continue;
-    }
-    if (isHashLineComment(sql, i)) {
-      i = skipLine(sql, i + 1);
-      continue;
-    }
+    if (ch === "(") depth += 1;
+    if (ch === ")") depth = Math.max(0, depth - 1);
     if (ch === "@") {
       const name = readParameterName(sql, i + 1);
-      if (name && next !== "@" && sql[i - 1] !== "@" && isSetAssignmentTarget(sql, i + 1 + name.length)) {
+      if (name && next !== "@" && sql[i - 1] !== "@" && isSetAssignmentTarget(sql, i + 1 + name.length, allowEquals)) {
         declared.add(name.toLowerCase());
         i += 1 + name.length;
         continue;
@@ -1576,10 +1777,10 @@ function readNextKeyword(sql: string, start: number): { word: string; end: numbe
   return { word: sql.slice(i, end).toLowerCase(), end };
 }
 
-function isSetAssignmentTarget(sql: string, start: number): boolean {
+function isSetAssignmentTarget(sql: string, start: number, allowEquals = true): boolean {
   let i = start;
   while (i < sql.length && /\s/.test(sql[i])) i += 1;
-  return sql[i] === "=" || (sql[i] === ":" && sql[i + 1] === "=");
+  return (allowEquals && sql[i] === "=") || (sql[i] === ":" && sql[i + 1] === "=");
 }
 
 function isLineStatementStart(sql: string, start: number): boolean {
@@ -1598,11 +1799,85 @@ function matchesWord(sql: string, start: number, word: string): boolean {
   return !PARAMETER_NAME_CHAR_RE.test(sql[start - 1] ?? "") && !PARAMETER_NAME_CHAR_RE.test(sql[start + word.length] ?? "");
 }
 
+// A field like tag=demo-select@region=west must not declare @region for the
+// whole script before the parameter scan even reaches a real use of that name.
+function matchesVariableStatement(sql: string, start: number, keyword: string, setTargetStarts: ReadonlySet<number>): boolean {
+  if (!matchesWord(sql, start, keyword)) return false;
+  const at = start + keyword.length;
+  // A value such as key=set,tag=... does not start an assignment list.
+  if (sql[previousSqlSignificantIndex(sql, start)] === "=" || sql[skipSqlWhitespaceAndComments(sql, at)] === ",") return false;
+  return sql[at] !== "@" || !isEmbeddedAtAssignment(sql, at, setTargetStarts);
+}
+
+const COMPACT_AT_COMPARISON = /^(?:if|elsif|while|where|and|or|not|on|having|when|then|else|case|return|select|by)$/i;
+
+// Replacing WHERE@id=1 with a number needs a token boundary (WHERE 2=1).
+// A quote, parenthesis or existing space already separates the tokens.
+function needsAtComparisonSeparator(sql: string, occurrence: ParameterOccurrence, literal: string, kind: SqlParameterValueKind): boolean {
+  if (occurrence.syntax !== "sqlserver" || !PARAMETER_NAME_CHAR_RE.test(literal[0] ?? "") || !PARAMETER_NAME_CHAR_RE.test(sql[occurrence.start - 1] ?? "")) return false;
+  if (sql[occurrence.end] === "." || !COMPACT_AT_COMPARISON.test(previousKeyword(sql, occurrence.start))) return false;
+  if (kind !== "raw") return true;
+
+  // Raw placeholders may intentionally complete an identifier. Only split
+  // them from a keyword when the next SQL token starts a comparison.
+  const next = skipSqlWhitespaceAndComments(sql, occurrence.end);
+  return /[=<>]/.test(sql[next] ?? "") || sql.startsWith("!=", next) || ["is", "in", "not", "like", "between"].some((word) => matchesWord(sql, next, word));
+}
+
+// Pasted fields can contain prefix@key=value. Keep compact SQL such as
+// WHERE@id=1 and CONTENT@value, as well as standalone comparisons like @id=1.
+function isEmbeddedAtAssignment(sql: string, at: number, setTargetStarts: ReadonlySet<number>): boolean {
+  if (!PARAMETER_NAME_CHAR_RE.test(sql[at - 1] ?? "")) return false;
+  const name = readParameterName(sql, at + 1);
+  if (!name || sql[at + 1 + name.length] !== "=") return false;
+  let start = at - 1;
+  while (start > 0 && PARAMETER_NAME_CHAR_RE.test(sql[start - 1])) start -= 1;
+  const prefix = sql.slice(start, at);
+  if (!isSqlKeyword(prefix) && !COMPACT_AT_COMPARISON.test(prefix) && !/^(?:declare|exec(?:ute)?)$/i.test(prefix)) return true;
+
+  // The whole field value may be a keyword, as in tag = if@region=west.
+  let before = start;
+  while (before > 0 && /[ \t]/.test(sql[before - 1])) before -= 1;
+  if (sql[before - 1] === "=") return true;
+
+  // A keyword can end a multi-word value (tag=demo-where or tag=demo where).
+  // Stop at the previous @ so adjacent candidates never rescan the same record.
+  let fieldStart = before;
+  while (fieldStart > 0 && !/[;,\r\n@]/.test(sql[fieldStart - 1])) fieldStart -= 1;
+  const field = sql.slice(fieldStart, at);
+  if (before < start) {
+    // A comma or newline can also introduce another SET item, as in
+    // UPDATE t SET n=1, m=2 WHERE@id=1.
+    if (setTargetStarts.has(skipSqlWhitespaceAndComments(sql, fieldStart))) return false;
+    // A comparison can continue a clause on the previous line or introduce
+    // more than one keyword before the parameter, e.g. x=1 AND NOT@flag=1.
+    if (isSqlKeyword(previousKeyword(sql, fieldStart))) return false;
+    if (/[ \t](?:and|or)(?:[ \t]|$)/i.test(field)) return false;
+  }
+  return /^[ \t]*[\p{L}_][\p{L}\p{N}_-]*[ \t]*=[\p{L}\p{N}_ \t-]*$/u.test(field);
+}
+
 function readParameterName(sql: string, start: number): string {
   if (!PARAMETER_NAME_START_RE.test(sql[start] ?? "")) return "";
   let i = start + 1;
   while (i < sql.length && PARAMETER_NAME_CHAR_RE.test(sql[i])) i += 1;
   return sql.slice(start, i);
+}
+
+/**
+ * Match the bracketed-shell placeholder `[${name}]` (Navicat-style). All five
+ * segments — "[", "${", a valid parameter name, "}", "]" — must match, and the
+ * brackets belong to the token so they disappear on substitution. Any mismatch
+ * returns null so the caller falls back to the default "[" handling without
+ * consuming characters.
+ */
+function tryReadBracketedShellPlaceholder(sql: string, start: number): ParameterOccurrence | null {
+  if (sql[start] !== "[" || sql[start + 1] !== "$" || sql[start + 2] !== "{") return null;
+  const closeBrace = sql.indexOf("}", start + 3);
+  if (closeBrace === -1 || sql[closeBrace + 1] !== "]") return null;
+  const name = sql.slice(start + 3, closeBrace).trim();
+  if (!PARAMETER_NAME_RE.test(name)) return null;
+  return { key: name, name, syntax: "bracketed-shell", token: sql.slice(start, closeBrace + 2), start, end: closeBrace + 2 };
 }
 
 /** Match only unprefixed quote + exact `${name}`/`#{name}` + same quote. Leaves skipQuoted unchanged. */
@@ -1636,7 +1911,93 @@ function tryReadQuotedBracedPlaceholder(sql: string, start: number, quote: "'" |
     name,
     syntax,
     token: sql.slice(start, end),
-    ...(quote === "\'" ? { replacement: "quoted-string" as const } : {}),
+    ...(quote === "'" ? { replacement: "quoted-string" as const } : {}),
+    start,
+    end,
+  };
+}
+
+// DATE/TIMESTAMP literals attach their keyword to the quote (`date'2026-01-01'`,
+// `timestamp'...'`), unlike character-set introducers (`_utf8mb4'...'`) that the
+// prefix check keeps intact. Parameters inside them fill the literal as usual.
+function isDateTimeLiteralIntroducer(sql: string, quoteStart: number): boolean {
+  let wordStart = quoteStart;
+  while (wordStart > 0 && PARAMETER_NAME_CHAR_RE.test(sql[wordStart - 1] ?? "")) wordStart -= 1;
+  if (wordStart === quoteStart) return false;
+  const introducer = sql.slice(wordStart, quoteStart).toLowerCase();
+  return introducer === "date" || introducer === "time" || introducer === "timestamp" || introducer === "interval";
+}
+
+function tryReadQuotedSubstitutionPlaceholder(sql: string, start: number, databaseType?: DatabaseType): ParameterOccurrence | null {
+  if (sql[start] !== "'") return null;
+  if (hasSqlStringLiteralPrefix(sql, start)) return null;
+
+  const contentStart = start + 1;
+  if (sql[contentStart] !== "&") return null;
+
+  const isDouble = sql[contentStart + 1] === "&";
+  const prefixLength = isDouble ? 2 : 1;
+  const nameStart = contentStart + prefixLength;
+  if (sql[nameStart] === "&") return null;
+  if (/^&(?:lt|gt|amp|quot|apos);/i.test(sql.slice(contentStart))) return null;
+
+  let nameEnd = nameStart;
+  if (/[0-9]/.test(sql[nameStart] ?? "")) {
+    while (nameEnd < sql.length && /[0-9]/.test(sql[nameEnd] ?? "")) nameEnd += 1;
+  } else if (PARAMETER_NAME_START_RE.test(sql[nameStart] ?? "")) {
+    while (nameEnd < sql.length && PARAMETER_NAME_CHAR_RE.test(sql[nameEnd] ?? "")) nameEnd += 1;
+  } else {
+    return null;
+  }
+  if (nameEnd === nameStart) return null;
+
+  const name = sql.slice(nameStart, nameEnd);
+  let contentEnd = nameEnd;
+  if (sql[contentEnd] === ".") contentEnd += 1;
+
+  if (sql[contentEnd] !== "'") return null;
+  const quoteEnd = contentEnd + 1;
+  if (skipQuoted(sql, start, "'", databaseType) !== quoteEnd) return null;
+
+  return {
+    key: name,
+    name,
+    syntax: "substitution",
+    token: sql.slice(start, quoteEnd),
+    replacement: "quoted-string",
+    start,
+    end: quoteEnd,
+  };
+}
+
+function readSubstitutionParameterOccurrence(sql: string, start: number): ParameterOccurrence | null {
+  if (start > 0 && (PARAMETER_NAME_CHAR_RE.test(sql[start - 1] ?? "") || sql[start - 1] === "?" || sql[start - 1] === "&")) return null;
+
+  const isDouble = sql[start + 1] === "&";
+  const prefixLength = isDouble ? 2 : 1;
+  const nameStart = start + prefixLength;
+  if (sql[nameStart] === "&") return null;
+  if (/^&(?:lt|gt|amp|quot|apos);/i.test(sql.slice(start))) return null;
+
+  let nameEnd = nameStart;
+  if (/[0-9]/.test(sql[nameStart] ?? "")) {
+    while (nameEnd < sql.length && /[0-9]/.test(sql[nameEnd] ?? "")) nameEnd += 1;
+  } else if (PARAMETER_NAME_START_RE.test(sql[nameStart] ?? "")) {
+    while (nameEnd < sql.length && PARAMETER_NAME_CHAR_RE.test(sql[nameEnd] ?? "")) nameEnd += 1;
+  } else {
+    return null;
+  }
+  if (nameEnd === nameStart) return null;
+
+  const name = sql.slice(nameStart, nameEnd);
+  let end = nameEnd;
+  if (sql[end] === ".") end += 1;
+
+  return {
+    key: name,
+    name,
+    syntax: "substitution",
+    token: sql.slice(start, end),
     start,
     end,
   };
@@ -1692,6 +2053,10 @@ function hasSqlStringLiteralPrefix(sql: string, quoteStart: number): boolean {
     return true;
   }
 
+  // DATE/TIME/TIMESTAMP/INTERVAL literals are keywords attached to the quote
+  // (`date'...'`), not introducers: parameters in them keep their quoted form.
+  if (isDateTimeLiteralIntroducer(sql, quoteStart)) return false;
+
   // SQL dialects attach word-like introducers directly to the quote. Reject the
   // whole category so typed replacement cannot leave invalid prefixes such as
   // `_utf8mb4TRUE`, and so future introducers do not require another allowlist.
@@ -1737,10 +2102,11 @@ function skipQuoted(sql: string, start: number, quote: string, databaseType?: Da
 }
 
 function skipBracketIdentifier(sql: string, start: number, databaseType?: DatabaseType): number {
-  // PostgreSQL uses square brackets for ARRAY constructors and subscripts, not
-  // for delimited identifiers. Leave the opening bracket in the lexical stream
-  // so quoted array elements cannot corrupt the following SQL state.
-  if (databaseType === "postgres") return start + 1;
+  // Several engines use square brackets for ARRAY / LIST literals or subscripts
+  // (PostgreSQL, StarRocks, Doris, ClickHouse, DuckDB, ...) rather than for
+  // delimited identifiers. Leave their opening bracket in the lexical stream
+  // so shell/MyBatis parameters inside array elements are still recognized.
+  if (!usesBracketQuotedIdentifiers(databaseType)) return start + 1;
 
   let i = start + 1;
   while (i < sql.length) {
@@ -1754,6 +2120,12 @@ function skipBracketIdentifier(sql: string, start: number, databaseType?: Databa
     i += 1;
   }
   return sql.length;
+}
+
+function usesBracketQuotedIdentifiers(databaseType?: DatabaseType): boolean {
+  // Keep the historical no-dialect fallback and the dialects that parse `[name]`
+  // as a quoted identifier. Other engines must not swallow bracketed arrays.
+  return databaseType === undefined || databaseType === "sqlserver" || databaseType === "sqlite" || databaseType === "jdbc" || databaseType === "access";
 }
 
 function skipLine(sql: string, start: number): number {
