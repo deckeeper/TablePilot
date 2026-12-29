@@ -1,4 +1,4 @@
-import type { SqlCompletionColumn, SqlCompletionContext, SqlCompletionReferencedTable } from "@/lib/sql/sqlCompletion";
+import { normalizeUpdateReferencedTables, removeActiveTableCompletionReference, type SqlCompletionColumn, type SqlCompletionContext, type SqlCompletionReferencedTable } from "@/lib/sql/sqlCompletion";
 import { SQL_SEMANTIC_DIALECTS } from "@/lib/sql/semantic/dialect";
 import type { SqlSemanticModel, SqlSemanticRowSource, SqlSemanticSpan, SqlSemanticToken } from "@/lib/sql/semantic/types";
 
@@ -340,6 +340,9 @@ export function sqlCompletionContextFromSemantic(model: SqlSemanticModel, base: 
     return base;
   }
   const replacementRange = model.cursorIntent.replacementRange;
+  // T-SQL EXEC only accepts stored procedures here, while the semantic routine
+  // intent also covers functions and other dialects' routine-call syntax.
+  if (model.dialectId === "sqlserver" && base.contextKind === "exec") return { ...base, replacementRange: replacementRangeAlignedWithPrefix(model, base.prefix, replacementRange) };
   if (model.cursorIntent.confidence === "low") return { ...base, replacementRange: replacementRangeAlignedWithPrefix(model, base.prefix, replacementRange) };
   if ((base.suggestTables || base.exclusiveTableSuggestions) && model.cursorIntent.kind !== "table" && model.cursorIntent.kind !== "schema" && model.cursorIntent.kind !== "catalog" && model.cursorIntent.kind !== "delete_target") {
     return { ...base, replacementRange: replacementRangeAlignedWithPrefix(model, base.prefix, replacementRange) };
@@ -352,11 +355,18 @@ export function sqlCompletionContextFromSemantic(model: SqlSemanticModel, base: 
   const prefix = useBaseTrailingIdentifier ? base.prefix : model.cursorIntent.prefix;
   const qualifierParts = model.cursorIntent.qualifierParts.length > 0 ? [...model.cursorIntent.qualifierParts] : useBaseTrailingIdentifier ? base.qualifierParts : undefined;
   const qualifier = qualifierParts?.join(".");
-  const referencedTables = sqlSemanticReferencedTables(model);
+  let referencedTables = sqlSemanticReferencedTables(model);
+  if (model.statement.kind === "update" || base.statementKind === "update" || base.updateTarget) {
+    referencedTables = normalizeUpdateReferencedTables(referencedTables, model.dialectId === "sqlserver");
+  }
+  const suggestTables = scope.kind === "table" || scope.kind === "schema" || scope.kind === "catalog";
+  const activePrefixIsCte = model.rowSources.some((source) => source.kind === "cte" && source.name.toLowerCase() === prefix.toLowerCase());
+  if (suggestTables && prefix && referencedTables.length > 1 && !activePrefixIsCte) {
+    referencedTables = removeActiveTableCompletionReference(referencedTables, prefix, qualifier);
+  }
   const mutationTarget = semanticMutationTarget(model);
   const mutationDatabase = mutationTarget?.metadataTarget?.database;
   const mutationSchema = mutationTarget?.qualifierParts[mutationTarget.qualifierParts.length - 1];
-  const suggestTables = scope.kind === "table" || scope.kind === "schema" || scope.kind === "catalog";
   const suggestColumns = scope.kind === "columns";
   const suggestRoutines = scope.kind === "routine" || (suggestColumns && base.suggestRoutines && !base.exclusiveColumnSuggestions);
   const projectionAliases = sqlSemanticProjectionAliasColumns(model).map((column) => column.name);
@@ -371,13 +381,13 @@ export function sqlCompletionContextFromSemantic(model: SqlSemanticModel, base: 
     suggestColumns,
     suggestKeywords: scope.kind === "keyword" || (!suggestTables && !suggestColumns && !suggestRoutines),
     suggestRoutines,
-    suggestJoinConditions: model.cursorIntent.kind === "join_condition",
+    suggestJoinConditions: !!base.joinContinuation || model.cursorIntent.kind === "join_condition",
     exclusiveTableSuggestions: suggestTables,
     exclusiveColumnSuggestions: model.cursorIntent.kind === "alias_column" || model.cursorIntent.kind === "insert_column" || model.cursorIntent.kind === "update_column",
     exclusiveRoutineSuggestions: scope.kind === "routine",
     prioritizeSelectAliases: base.prioritizeSelectAliases || projectionAliases.length > 0,
     selectAliases: projectionAliases.length > 0 ? projectionAliases : base.selectAliases,
-    referencedTables: referencedTables.length > 0 ? referencedTables : base.referencedTables,
+    referencedTables: base.referencedTablesScoped ? base.referencedTables : referencedTables.length > 0 ? referencedTables : base.referencedTables,
     insertTable: model.cursorIntent.kind === "insert_column" ? mutationTarget?.name : base.insertTable,
     insertDatabase: model.cursorIntent.kind === "insert_column" ? mutationDatabase : base.insertDatabase,
     insertSchema: model.cursorIntent.kind === "insert_column" ? mutationSchema : base.insertSchema,

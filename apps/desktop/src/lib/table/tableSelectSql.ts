@@ -4,7 +4,7 @@ import { DATABASE_SCHEMA_QUALIFIED_TYPES } from "@/lib/database/databaseCapabili
 import { jdbcDriverProfileUsesSchemaQualification } from "@/lib/database/jdbcDialect";
 import * as api from "@/lib/backend/api.ts";
 import { parseSqlServerLinkedSchema, sqlServerLinkedTableName } from "@/lib/database/sqlServerLinkedServers.ts";
-import { isExplicitlyQuotedSqlIdentifier, quoteGaussDbJdbcIdentifier, requiresDamengIdentifierQuote, requiresMysqlIdentifierQuote, requiresOracleIdentifierQuote, requiresPostgresIdentifierQuote } from "@/lib/sql/sqlIdentifier.ts";
+import { isExplicitlyQuotedSqlIdentifier, quoteGaussDbJdbcIdentifier, requiresClickhouseIdentifierQuote, requiresDamengIdentifierQuote, requiresMysqlIdentifierQuote, requiresOracleIdentifierQuote, requiresPostgresIdentifierQuote, requiresSapHanaIdentifierQuote } from "@/lib/sql/sqlIdentifier.ts";
 import { sqlSemanticDialectFor } from "@/lib/sql/semantic/dialect";
 import { sqlSemanticTableNameSpans } from "@/lib/sql/semantic/model";
 import { tokenIsIdentifier, tokenizeSqlSemantic, unquoteSqlSemanticIdentifier } from "@/lib/sql/semantic/tokens";
@@ -23,6 +23,8 @@ export interface BuildTableSelectSqlOptions {
   tableType?: string;
   primaryKeys?: string[];
   columns?: string[];
+  /** Select exactly `columns` instead of the engine's default projection. For SQL that is read or copied, not for loading table data. */
+  projectColumns?: boolean;
   columnTypes?: string[];
   largeValuePreviewSize?: number;
   fallbackOrderColumns?: string[];
@@ -31,8 +33,8 @@ export interface BuildTableSelectSqlOptions {
   offset?: number;
   useDriverRowOffset?: boolean;
   whereInput?: string;
-  /** Time-series quick-open: inject a rolling `time` window when no WHERE is supplied. */
-  injectDefaultTimeSeriesWhere?: boolean;
+  /** Table-data view: let engines refuse an unbounded scan when no WHERE is supplied. */
+  guardUnboundedScan?: boolean;
   includeRowId?: boolean;
   catalog?: string;
   database?: string;
@@ -40,6 +42,13 @@ export interface BuildTableSelectSqlOptions {
   includeDatabaseName?: boolean;
   /** Omit optional identifier quotes while retaining quotes required by the dialect. */
   quoteIdentifiers?: boolean;
+  /**
+   * Identifier-folding dialect the connection's compatibility mode follows when
+   * deciding which bare names `quoteIdentifiers: false` may leave unquoted
+   * (e.g. Kingbase Oracle mode folds bare identifiers to uppercase, #17260).
+   * Defaults to `databaseType` when absent.
+   */
+  quoteFoldingDatabaseType?: DatabaseType;
 }
 
 const DATABASE_QUALIFIED_TABLE_TYPES = new Set<DatabaseType>(["mysql", "clickhouse", "doris", "starrocks", "goldendb"]);
@@ -54,7 +63,7 @@ const DATABASE_SCHEMA_PREFIXED_TABLE_TYPES = new Set<DatabaseType>(["sqlserver"]
 // objects through their full qualified name (`catalog.schema.table` /
 // `database.schema.table`), where dropping it would break the query.
 export function dropsSchemaQualifier(databaseType: DatabaseType | undefined, includeDatabaseName?: boolean, catalog?: string): boolean {
-  if (includeDatabaseName !== false || databaseType === undefined || DATABASE_SCHEMA_QUALIFIED_TYPES.has(databaseType)) return false;
+  if (includeDatabaseName !== false || databaseType === undefined || databaseType === "tdengine" || DATABASE_SCHEMA_QUALIFIED_TYPES.has(databaseType)) return false;
   return !catalog || catalog === "internal" || (databaseType !== "doris" && databaseType !== "starrocks");
 }
 
@@ -91,7 +100,9 @@ function sqlStatementSpans(sql: string, dialectId: string): Array<{ start: numbe
 }
 
 export function quoteTableIdentifier(databaseType: DatabaseType | undefined, name: string): string {
-  if ((databaseType === "gaussdb" || databaseType === "opengauss") && isExplicitlyQuotedSqlIdentifier(name)) return name;
+  // Mirrors Rust `quote_table_identifier`: re-quoting an already delimited name
+  // produced `"""neptune"""` and PostgreSQL rejected it (#14194).
+  if ((databaseType === "gaussdb" || databaseType === "opengauss" || databaseType === "postgres") && isExplicitlyQuotedSqlIdentifier(name)) return name;
   if (databaseType === "iotdb") return name;
   // SOQL has no delimited identifiers — `"Account"` is a string literal there and
   // `SELECT * FROM "Account"` fails with MALFORMED_QUERY. Mirrors the Rust
@@ -122,7 +133,7 @@ export function quoteTableIdentifier(databaseType: DatabaseType | undefined, nam
     databaseType === "goldendb"
   )
     return `\`${name.replace(/`/g, "``")}\``;
-  if (databaseType === "informix" && /^[A-Za-z_][A-Za-z0-9_$]*$/.test(name)) return name;
+  if ((databaseType === "informix" || databaseType === "gbase8s") && /^[A-Za-z_][A-Za-z0-9_$]*$/.test(name)) return name;
   if (databaseType === "neo4j") return quoteCypherIdentifier(name);
   if (databaseType === "sqlserver") return `[${name.replace(/\]/g, "]]")}]`;
   return `"${name.replace(/"/g, '""')}"`;
@@ -134,7 +145,7 @@ export function quoteTableDataIdentifier(databaseType: DatabaseType | undefined,
     return `${identifierQuote}${name.replaceAll(identifierQuote, identifierQuote + identifierQuote)}${identifierQuote}`;
   }
   if ((databaseType === "gaussdb" || databaseType === "opengauss" || databaseType === "postgres") && identifierQuote != null) return quoteGaussDbJdbcIdentifier(name, identifierQuote);
-  if ((databaseType === "kingbase" || databaseType === "informix" || databaseType === "spanner") && identifierQuote != null) {
+  if ((databaseType === "kingbase" || databaseType === "informix" || databaseType === "gbase8s" || databaseType === "spanner") && identifierQuote != null) {
     if (!identifierQuote) return name;
     return `${identifierQuote}${name.replaceAll(identifierQuote, identifierQuote + identifierQuote)}${identifierQuote}`;
   }
@@ -149,8 +160,9 @@ function quoteWithDelimiter(name: string, delimiter: string): string {
 function requiresIdentifierQuote(databaseType: DatabaseType | undefined, name: string, identifierQuote?: string): boolean {
   if (isExplicitlyQuotedSqlIdentifier(name)) return false;
   switch (databaseType) {
-    case "mysql":
     case "clickhouse":
+      return requiresClickhouseIdentifierQuote(name);
+    case "mysql":
     case "hive":
     case "argo":
     case "transwarp":
@@ -170,6 +182,8 @@ function requiresIdentifierQuote(databaseType: DatabaseType | undefined, name: s
       return requiresOracleIdentifierQuote(name);
     case "dameng":
       return requiresDamengIdentifierQuote(name);
+    case "saphana":
+      return requiresSapHanaIdentifierQuote(name);
     case "postgres":
     case "gaussdb":
     case "opengauss":
@@ -201,12 +215,24 @@ function quoteCypherIdentifier(name: string): string {
   return `\`${name.replace(/`/g, "``")}\``;
 }
 
-export function qualifiedTableName(options: Pick<BuildTableSelectSqlOptions, "databaseType" | "driverProfile" | "identifierQuote" | "schema" | "tableName" | "catalog" | "database" | "includeDatabaseName" | "quoteIdentifiers">): string {
-  const { databaseType, driverProfile, identifierQuote, schema, tableName, catalog, database, includeDatabaseName, quoteIdentifiers } = options;
-  const quoteTable = (name: string) => (quoteIdentifiers === false ? quoteTableIdentifierIfNeeded(databaseType, name, identifierQuote) : quoteTableIdentifier(databaseType, name));
-  const quoteTableData = (name: string) => (quoteIdentifiers === false ? quoteTableIdentifierIfNeeded(databaseType, name, identifierQuote) : quoteTableDataIdentifier(databaseType, name, identifierQuote));
-  if (databaseType === "informix" && driverProfile?.trim().toLowerCase() === "gbase8s") {
+export function tdengineTablePrefix({ database, schema, quoteIdentifiers }: Pick<BuildTableSelectSqlOptions, "database" | "schema" | "quoteIdentifiers">): string {
+  const namespace = database?.trim() || schema?.trim();
+  if (!namespace) return "";
+  const quoted = quoteIdentifiers === false ? quoteTableIdentifierIfNeeded("tdengine", namespace) : quoteTableIdentifier("tdengine", namespace);
+  return `${quoted}.`;
+}
+
+export function qualifiedTableName(options: Pick<BuildTableSelectSqlOptions, "databaseType" | "driverProfile" | "identifierQuote" | "schema" | "tableName" | "catalog" | "database" | "includeDatabaseName" | "quoteIdentifiers" | "quoteFoldingDatabaseType"> & { defaultSchema?: string }): string {
+  const { databaseType, driverProfile, identifierQuote, schema, tableName, catalog, database, includeDatabaseName, quoteIdentifiers, defaultSchema, quoteFoldingDatabaseType } = options;
+  const unquotedType = quoteFoldingDatabaseType ?? databaseType;
+  const quoteTable = (name: string) => (quoteIdentifiers === false ? quoteTableIdentifierIfNeeded(unquotedType, name, identifierQuote) : quoteTableIdentifier(databaseType, name));
+  const quoteTableData = (name: string) => (quoteIdentifiers === false ? quoteTableIdentifierIfNeeded(unquotedType, name, identifierQuote) : quoteTableDataIdentifier(databaseType, name, identifierQuote));
+  if (databaseType === "gbase8s" || (databaseType === "informix" && driverProfile?.trim().toLowerCase() === "gbase8s")) {
     return quoteTableData(tableName);
+  }
+  if (databaseType === "tdengine" || (databaseType === "jdbc" && driverProfile?.trim().toLowerCase() === "tdengine")) {
+    const prefix = tdengineTablePrefix(options);
+    if (prefix) return prefix + (quoteIdentifiers === false ? quoteTableIdentifierIfNeeded("tdengine", tableName) : quoteTableIdentifier("tdengine", tableName));
   }
   // Doris / StarRocks multi-catalog: address external-catalog tables with the
   // 3-part `catalog.database.table` form, which the engines accept directly.
@@ -230,8 +256,21 @@ export function qualifiedTableName(options: Pick<BuildTableSelectSqlOptions, "da
     return quoteTable(tableName);
   }
   if ((databaseType === "gaussdb" || databaseType === "opengauss" || databaseType === "postgres" || databaseType === "kingbase") && identifierQuote != null) {
+    // On the PostgreSQL family the schema — not the database, which these
+    // engines cannot cross on one connection — is the addressing dimension.
+    // It stays omitted by default (#9110), but a table outside the
+    // connection's default schema is always qualified (#13235): a bare name
+    // would silently resolve through search_path into the default schema's
+    // table. Callers without a known defaultSchema keep the legacy behavior.
     const quotedTable = quoteTableData(tableName);
-    if (dropsSchemaQualifier(databaseType, includeDatabaseName)) return quotedTable;
+    if (dropsSchemaQualifier(databaseType, includeDatabaseName)) {
+      const trimmedSchema = schema?.trim();
+      const trimmedDefault = defaultSchema?.trim();
+      if (trimmedSchema && trimmedDefault && trimmedSchema !== trimmedDefault) {
+        return `${quoteTableData(trimmedSchema)}.${quotedTable}`;
+      }
+      return quotedTable;
+    }
     const trimmedSchema = schema?.trim();
     if (trimmedSchema) {
       return `${quoteTableData(trimmedSchema)}.${quotedTable}`;
@@ -271,7 +310,7 @@ export function qualifiedTableName(options: Pick<BuildTableSelectSqlOptions, "da
     if (databaseType === "sqlserver") {
       const linked = parseSqlServerLinkedSchema(schema);
       if (linked) {
-        return quoteIdentifiers === false ? [linked.server, linked.catalog, linked.schema, tableName].map((name) => quoteTableIdentifierIfNeeded(databaseType, name)).join(".") : sqlServerLinkedTableName(linked, tableName);
+        return quoteIdentifiers === false ? [linked.server, linked.catalog, linked.schema, tableName].map((name) => quoteTableIdentifierIfNeeded(unquotedType, name)).join(".") : sqlServerLinkedTableName(linked, tableName);
       }
       // issue #9262: SQL Server can address every table on the connection as
       // `database.schema.table`, and the setting opts that three-part form in.
@@ -443,8 +482,8 @@ export function normalizeWhereInput(whereInput?: string): string {
  * so the columns must be awaited before the statement is generated rather than
  * refreshed in the background.
  *
- * * MySQL / PostgreSQL: the large-value preview projection is derived from the
- *   column types and primary keys.
+ * * MySQL / PostgreSQL / Oracle: the large-value preview projection is derived
+ *   from the column types and primary keys.
  * * Salesforce: SOQL has no `SELECT *`. With no known fields the backend builder
  *   falls back to the `FIELDS(ALL)` selector, which the org only accepts with
  *   `LIMIT 200` or less — awaiting the describe keeps every page size working.
@@ -452,7 +491,7 @@ export function normalizeWhereInput(whereInput?: string): string {
  *   vertex/edge value instead of separate property columns.
  */
 export function requiresEagerTableMetadataForDataOpen(databaseType: DatabaseType | undefined): boolean {
-  return databaseType === "mysql" || databaseType === "postgres" || databaseType === "salesforce" || databaseType === "neo4j" || databaseType === "nebula";
+  return databaseType === "mysql" || databaseType === "postgres" || databaseType === "oracle" || databaseType === "salesforce" || databaseType === "neo4j" || databaseType === "nebula";
 }
 
 export async function buildTableSelectSql(options: BuildTableSelectSqlOptions): Promise<string> {

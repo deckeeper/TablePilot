@@ -3,6 +3,8 @@ import type { DatabaseBackupExecutionConfig, DatabaseBackupRun, DatabaseBackupSc
 export interface DatabaseBackupSnapshot {
   schedules: DatabaseBackupSchedule[];
   runs: DatabaseBackupRun[];
+  /** Older workers report both pending and claimed runs as running. */
+  queuedRunIds?: string[];
   migrated: boolean;
   heartbeat: string | null;
   destinationRoot: string | null;
@@ -17,7 +19,8 @@ export type DatabaseBackupCommand =
   | { action: "run"; request: { scheduleId?: string; config?: DatabaseBackupExecutionConfig; displayName?: string; timeZone?: string } }
   | { action: "cancel"; id: string }
   | { action: "rename"; id: string; name: string }
-  | { action: "deleteRuns"; ids: string[] };
+  | { action: "deleteRuns"; ids: string[] }
+  | { action: "import"; files: string[] };
 
 export interface DatabaseBackupBackgroundStatus {
   enabled: boolean;

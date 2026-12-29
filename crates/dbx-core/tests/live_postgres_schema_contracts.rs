@@ -2,6 +2,130 @@ use dbx_core::db::postgres::*;
 use std::time::Duration;
 
 #[tokio::test]
+#[ignore = "requires DBX_TEST_POSTGRES_URL pointing at a writable PostgreSQL 12+ database"]
+async fn postgres_display_ddl_round_trips_unique_constraints_and_standalone_indexes() {
+    let url = std::env::var("DBX_TEST_POSTGRES_URL").expect("DBX_TEST_POSTGRES_URL");
+    let pool = connect_with_max_connections(&url, Duration::from_secs(5), 1).await.unwrap();
+    let schema = format!("dbx_17351_{}", uuid::Uuid::new_v4().simple());
+    let client = pool.get().await.unwrap();
+    client
+        .batch_execute(&format!(
+            r#"BEGIN; SET LOCAL statement_timeout = '5s';
+               CREATE SCHEMA {schema};
+               CREATE TABLE {schema}.accounts (
+                   tenant int, login text, code text CONSTRAINT "uq""code" UNIQUE, alias text,
+                   CONSTRAINT uq_login UNIQUE (tenant, login) DEFERRABLE INITIALLY DEFERRED
+               );
+               CREATE UNIQUE INDEX ux_alias ON {schema}.accounts (alias);
+               CREATE TABLE {schema}.tenants (id int PRIMARY KEY);
+               CREATE TABLE {schema}.events (
+                   id int PRIMARY KEY, code text, tenant int REFERENCES {schema}.tenants(id),
+                   CONSTRAINT uq_event UNIQUE (id, code)
+               )
+                   PARTITION BY RANGE (id);
+               CREATE TABLE {schema}.recent PARTITION OF {schema}.events DEFAULT;
+               ALTER TABLE {schema}.recent ADD CONSTRAINT uq_local UNIQUE (code);"#
+        ))
+        .await
+        .unwrap();
+    // A modern server can also reach the compatibility query after a catalog error.
+    let child_oid: i64 =
+        client.query_one(&format!("SELECT '{schema}.recent'::regclass::bigint"), &[]).await.unwrap().get(0);
+    let compat = get_table_partition_local_objects_for_relations_with_sql(
+        &client,
+        postgres_table_partition_local_objects_for_relations_compat_sql(),
+        &[child_oid],
+    )
+    .await
+    .unwrap();
+    let child = &compat[&child_oid];
+    assert!(!child.has_primary_key, "{child:?}");
+    assert!(child.foreign_keys.is_empty(), "{child:?}");
+    assert!(child.foreign_key_definitions.is_empty(), "{child:?}");
+    let local = &child.unique_constraint_definitions;
+    assert_eq!(local.len(), 1, "{local:?}");
+    assert!(local.contains_key("uq_local"));
+
+    // Compare the catalog after replay, including which indexes are owned by constraints.
+    let catalog = "SELECT t.relname, i.relname, pg_catalog.pg_get_constraintdef(c.oid, true)
+                   FROM pg_catalog.pg_index ix
+                   JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid
+                   JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid
+                   JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+                   LEFT JOIN pg_catalog.pg_constraint c ON c.conindid = i.oid AND c.contype = 'u'
+                   WHERE n.nspname = $1 AND ix.indisunique ORDER BY t.relname, i.relname";
+    let definitions = |rows: Vec<tokio_postgres::Row>| {
+        rows.into_iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect::<Vec<(String, String, Option<String>)>>()
+    };
+    let expected = definitions(client.query(catalog, &[&schema]).await.unwrap());
+    drop(client);
+
+    for table in ["accounts", "events"] {
+        let ddl = dbx_core::schema::pg_ddl_with_partitions(&pool, &schema, table).await.unwrap();
+        let client = pool.get().await.unwrap();
+        client.batch_execute(&format!("DROP TABLE {schema}.{table}; {ddl}")).await.unwrap();
+        assert_eq!(definitions(client.query(catalog, &[&schema]).await.unwrap()), expected, "{ddl}");
+    }
+    pool.get().await.unwrap().batch_execute("ROLLBACK").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires DBX_TEST_POSTGRES_URL pointing at a writable PostgreSQL 12+ database"]
+async fn postgres_column_collations_round_trip_through_single_and_partition_tree_ddl() {
+    let url = std::env::var("DBX_TEST_POSTGRES_URL").expect("DBX_TEST_POSTGRES_URL");
+    // Keep the schema and both replays inside one transaction on the session pool.
+    let pool = connect_with_max_connections(&url, Duration::from_secs(5), 1).await.unwrap();
+    let schema = format!("dbx.17266_{}", uuid::Uuid::new_v4().simple());
+    let namespace = pg_quote_ident(&schema);
+    let table = format!("{namespace}.items");
+    let custom = format!("{namespace}.\"sort\"\"order\"");
+    let client = pool.get().await.unwrap();
+    client
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL statement_timeout = '5s';
+             CREATE SCHEMA {namespace};
+             CREATE COLLATION {namespace}.\"C\" FROM pg_catalog.\"POSIX\";
+             CREATE COLLATION {custom} FROM \"C\";
+             CREATE DOMAIN {namespace}.code AS text COLLATE \"C\";
+             CREATE TABLE {table} (
+                 id integer, sort_key varchar(10) COLLATE \"C\" NOT NULL, plain text,
+                 label text COLLATE {custom}, inherited {namespace}.code,
+                 overridden {namespace}.code COLLATE \"default\"
+             ) PARTITION BY RANGE (id);
+             CREATE TABLE {namespace}.other PARTITION OF {table} DEFAULT;"
+        ))
+        .await
+        .unwrap();
+    let columns = format!(
+        "SELECT array_agg(attcollation::bigint ORDER BY attnum)
+         FROM pg_catalog.pg_attribute WHERE attrelid = '{table}'::regclass AND attnum > 0 AND NOT attisdropped"
+    );
+    let expected: Vec<i64> = client.query_one(&columns, &[]).await.unwrap().get(0);
+    drop(client);
+
+    let single = dbx_core::schema::pg_ddl(&pool, &schema, "items").await.unwrap();
+    let tree = dbx_core::schema::pg_ddl_with_partitions(&pool, &schema, "items").await.unwrap();
+    let client = pool.get().await.unwrap();
+    for ddl in [single, tree] {
+        // A different search_path at replay must not redirect pg_catalog."C".
+        client
+            .batch_execute(&format!(
+                "SAVEPOINT src; SET LOCAL search_path = {namespace}, pg_catalog; DROP TABLE {table}; {ddl}"
+            ))
+            .await
+            .unwrap();
+        let restored: Vec<i64> = client.query_one(&columns, &[]).await.unwrap().get(0);
+        assert_eq!(restored, expected, "{ddl}");
+        assert_eq!(ddl.matches(" COLLATE ").count(), 3, "{ddl}");
+        assert!(ddl.contains(&format!(" COLLATE {custom}")), "{ddl}");
+        client.batch_execute("ROLLBACK TO src").await.unwrap();
+    }
+    client.batch_execute("ROLLBACK").await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires DBX_TEST_POSTGRES_URL pointing at a writable PostgreSQL database"]
 async fn postgres_owned_serial_table_ddl_round_trips_without_external_sequences() {
     let url = std::env::var("DBX_TEST_POSTGRES_URL").expect("DBX_TEST_POSTGRES_URL");
@@ -384,6 +508,77 @@ async fn postgres_legacy_batched_ddl_metadata_preserves_relation_pairs_across_co
 
     assert!(child_ddl.contains("FOREIGN KEY"), "child ddl: {child_ddl}");
     assert!(!without_fk_ddl.contains("FOREIGN KEY"), "without-fk ddl: {without_fk_ddl}");
+}
+
+#[tokio::test]
+#[ignore = "requires DBX_TEST_POSTGRES_URL pointing at a writable PostgreSQL 15+ database"]
+async fn postgres_foreign_key_options_round_trip_through_single_and_partition_tree_ddl() {
+    let url = std::env::var("DBX_TEST_POSTGRES_URL").expect("DBX_TEST_POSTGRES_URL");
+    let pool = connect(&url, Duration::from_secs(5)).await.expect("connect postgres");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let source = format!("dbx_fk_options_{}", &suffix[..10]);
+    let references = format!("{source}_refs");
+    let source_ident = pg_quote_ident(&source);
+    let references_ident = pg_quote_ident(&references);
+    let client = pool.get().await.expect("get postgres client");
+    client.batch_execute(&format!(
+        "CREATE SCHEMA {source_ident}; CREATE SCHEMA {references_ident};
+         CREATE TABLE {references_ident}.\"parent(table\" (\"id)\" integer, version integer, PRIMARY KEY (\"id)\", version));
+         CREATE TABLE {source_ident}.children (
+           id integer, \"parent)a\" integer, \"parent\"\"b\" integer,
+           CONSTRAINT fk_parent FOREIGN KEY (\"parent)a\", \"parent\"\"b\")
+             REFERENCES {references_ident}.\"parent(table\" (\"id)\", version)
+             MATCH FULL ON UPDATE RESTRICT ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED
+         ) PARTITION BY RANGE (id);
+         CREATE TABLE {source_ident}.children_default PARTITION OF {source_ident}.children DEFAULT;
+         ALTER TABLE {source_ident}.children_default ADD CONSTRAINT fk_local
+           FOREIGN KEY (\"parent)a\", \"parent\"\"b\") REFERENCES {references_ident}.\"parent(table\" (\"id)\", version)
+           ON UPDATE CASCADE ON DELETE SET NULL (\"parent)a\") DEFERRABLE INITIALLY IMMEDIATE NOT VALID;"
+    )).await.expect("create foreign key option fixtures");
+
+    for include_tree in [false, true] {
+        let replay = format!("{source}_{}", if include_tree { "tree" } else { "single" });
+        let replay_ident = pg_quote_ident(&replay);
+        let ddl = if include_tree {
+            dbx_core::schema::pg_ddl_with_partitions(&pool, &source, "children").await
+        } else {
+            dbx_core::schema::pg_ddl(&pool, &source, "children").await
+        }
+        .expect("read foreign key DDL");
+        client
+            .batch_execute(&format!("CREATE SCHEMA {replay_ident}; {}", ddl.replace(&source_ident, &replay_ident)))
+            .await
+            .unwrap_or_else(|error| panic!("replay foreign key DDL: {error:?}; DDL: {ddl}"));
+        let mut snapshots = Vec::new();
+        for schema in [&source, &replay] {
+            let result = execute_query(
+                &pool,
+                &format!(
+                    "SELECT c.relname::text, con.conname::text, con.condeferrable, con.condeferred,
+                        con.confupdtype::text, con.confdeltype::text, con.convalidated,
+                        pg_catalog.pg_get_constraintdef(con.oid, true) AS definition
+                 FROM pg_catalog.pg_constraint con
+                 JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = {} AND con.contype = 'f'
+                   AND (c.relname = 'children' OR {})
+                 ORDER BY c.relname, con.conname",
+                    pg_quote_literal(schema),
+                    include_tree
+                ),
+            )
+            .await
+            .expect("snapshot restored constraint properties");
+            assert!(!result.rows.is_empty());
+            snapshots.push(result.rows);
+        }
+        assert_eq!(snapshots[0], snapshots[1], "foreign key options changed; DDL: {ddl}");
+        client.batch_execute(&format!("DROP SCHEMA {replay_ident} CASCADE")).await.expect("drop replay schema");
+    }
+    client
+        .batch_execute(&format!("DROP SCHEMA {source_ident} CASCADE; DROP SCHEMA {references_ident} CASCADE"))
+        .await
+        .expect("drop fixture schemas");
 }
 
 #[tokio::test]

@@ -1,9 +1,10 @@
-import { computed, type ComputedRef, type Ref } from "vue";
+import { computed, getCurrentScope, onScopeDispose, ref, watch, type ComputedRef, type Ref } from "vue";
 import * as api from "@/lib/backend/api";
 import { isSchemaAware } from "@/lib/database/databaseCapabilities";
 import { applyDdlDatabaseQualifier, omitDdlIdentifierQuotes } from "@/lib/sql/ddlDisplay";
 import { sqlFormatDialectForDbType } from "@/lib/sql/sqlFormatter";
-import { loadObjectDdl } from "@/lib/metadata/objectDdlCache";
+import { loadObjectDdl, type ObjectDdlRequest } from "@/lib/metadata/objectDdlCache";
+import type { DdlTextPreferences } from "@/lib/sql/ddlTextPreferences";
 import { loadObjectMetadataFacet } from "@/lib/metadata/objectMetadataCache";
 import { tableObjectSourceKind } from "@/lib/table/tableObjectSourceKind";
 import { columnIndexMetadataRequestCurrent, columnIndexTableIdentity } from "@/lib/dataGrid/dataGridColumnIndexIcon";
@@ -11,6 +12,7 @@ import { foreignKeyMetadataRequestCurrent, foreignKeyTableIdentity } from "@/lib
 import { refreshLoadedMongoIndexes } from "@/lib/mongo/mongoIndexMetadata";
 import type { ColumnInfo, ConstraintInfo, DatabaseType, ForeignKeyInfo, IndexInfo, PgTablePartitioning, TriggerInfo } from "@/types/database";
 import { useConnectionStore } from "@/stores/connectionStore";
+import { quoteFoldingDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
 
 type SettingsStore = ReturnType<typeof import("@/stores/settingsStore").useSettingsStore>;
 type ConnectionStore = ReturnType<typeof useConnectionStore>;
@@ -77,6 +79,8 @@ export interface DataGridTableMetadataLoaderOptions {
   resolvedDatabaseType: ComputedRef<DatabaseType | undefined>;
   canShowTableIndexes: ComputedRef<boolean>;
   showTableInfo: Ref<boolean>;
+  /** The grid's own DDL switches; without them the editor settings decide. */
+  ddlPreferences?: Ref<DdlTextPreferences>;
   toast: (message: string, duration?: number) => void;
   formatBackendError: (error: unknown) => string;
   toastMongoIndexRefreshError: (message: string) => void;
@@ -126,24 +130,70 @@ export function useDataGridTableMetadataLoaders(options: DataGridTableMetadataLo
   const currentForeignKeyTableIdentity = computed(() => currentTableIdentity("foreignKeys"));
   const currentConstraintTableIdentity = computed(() => currentTableIdentity("constraints"));
 
-  async function fetchDdl(force = options.settingsStore.editorSettings.refreshDdlOnOpen) {
-    const request = tableRequest();
+  // #16698: the page owns its DDL switches, so the request and its cache key
+  // follow them instead of the shared editor settings.
+  const separateDdlIndexes = computed(() => options.ddlPreferences?.value.separateDdlIndexes ?? options.settingsStore.editorSettings.separateDdlIndexes);
+
+  let ddlRequestGeneration = 0;
+  const ddlError = ref("");
+  watch(
+    [
+      () => props.connectionId,
+      () => props.database,
+      () => props.schema,
+      () => props.tableMeta?.database,
+      () => props.tableMeta?.schema,
+      () => props.tableMeta?.catalog,
+      () => props.tableMeta?.tableName,
+      () => props.tableMeta?.tableType,
+      options.resolvedDatabaseType,
+      () => (options.resolvedDatabaseType.value === "oracle" || options.resolvedDatabaseType.value === "oceanbase-oracle") && separateDdlIndexes.value,
+    ],
+    () => {
+      ddlRequestGeneration++;
+      state.ddlContent.value = "";
+      state.ddlLoading.value = false;
+      ddlError.value = "";
+    },
+    { flush: "sync" },
+  );
+  if (getCurrentScope())
+    onScopeDispose(() => {
+      ddlRequestGeneration++;
+    });
+
+  // The properties drawer has no cache preference; reopening it must reflect external schema changes.
+  async function fetchDdl(force = true) {
+    const request: ObjectDdlRequest | undefined = tableRequest();
     if (!request) return;
     // Query execution and source-table metadata can belong to different
     // databases (for example SQL Server three-part table references).
     request.database = props.tableMeta?.database || request.database;
     request.schema = defaultSchema();
+    const requestGeneration = ++ddlRequestGeneration;
+    const databaseType = options.resolvedDatabaseType.value;
+    if (databaseType === "oracle" || databaseType === "oceanbase-oracle") request.separateIndexes = separateDdlIndexes.value;
+    const includeDatabaseName = options.settingsStore.editorSettings.generateSqlIncludeDatabaseName;
+    const quoteIdentifiers = options.settingsStore.editorSettings.generateSqlQuoteIdentifiers;
+    const sourceDatabase = props.tableMeta?.database;
     options.showTableInfo.value = true;
     state.ddlLoading.value = true;
+    ddlError.value = "";
     try {
       const { ddl } = await loadObjectDdl(request, { force });
-      const formatDialect = sqlFormatDialectForDbType(options.resolvedDatabaseType.value);
-      const unqualified = applyDdlDatabaseQualifier(ddl, formatDialect, options.resolvedDatabaseType.value, options.settingsStore.editorSettings.generateSqlIncludeDatabaseName, props.tableMeta?.database, props.tableMeta?.catalog);
-      state.ddlContent.value = options.settingsStore.editorSettings.generateSqlQuoteIdentifiers ? unqualified : omitDdlIdentifierQuotes(unqualified, formatDialect);
+      if (requestGeneration !== ddlRequestGeneration) return;
+      const formatDialect = sqlFormatDialectForDbType(databaseType);
+      // Kingbase compatibility modes fold identifiers like their mode dialect;
+      // removing optional quotes must follow that folding, not the raw type (#17260).
+      const quoteFoldingDialect = quoteIdentifiers ? formatDialect : sqlFormatDialectForDbType(quoteFoldingDatabaseTypeForConnection(options.connectionStore.getConfig(props.connectionId ?? "")) ?? databaseType);
+      const unqualified = applyDdlDatabaseQualifier(ddl, formatDialect, databaseType, includeDatabaseName, sourceDatabase, request.catalog);
+      state.ddlContent.value = quoteIdentifiers ? unqualified : omitDdlIdentifierQuotes(unqualified, quoteFoldingDialect);
     } catch (error: any) {
+      if (requestGeneration !== ddlRequestGeneration) return;
+      ddlError.value = String(error?.message || error);
       state.ddlContent.value = `-- Error: ${error}`;
     } finally {
-      state.ddlLoading.value = false;
+      if (requestGeneration === ddlRequestGeneration) state.ddlLoading.value = false;
     }
   }
 
@@ -313,6 +363,7 @@ export function useDataGridTableMetadataLoaders(options: DataGridTableMetadataLo
   }
 
   return {
+    ddlError,
     currentIndexTableIdentity,
     currentForeignKeyTableIdentity,
     currentConstraintTableIdentity,

@@ -3,8 +3,12 @@ use reqwest::Client as HttpClient;
 use serde::Deserialize;
 use std::time::{Duration, Instant};
 
-use super::{binary_value_to_json, http_client_builder, with_connection_timeout};
-use crate::sql::starts_with_executable_sql_keyword;
+use super::{
+    apply_http_proxy, apply_tls_certificates_for_driver, binary_value_to_json, http_client_builder,
+    with_connection_timeout,
+};
+use crate::models::connection::DatabaseType;
+use crate::sql::{split_sql_statements_for_database, starts_with_executable_sql_keyword};
 use crate::types::{
     ColumnInfo, DatabaseInfo, ForeignKeyInfo, IndexInfo, ObjectSource, ObjectSourceKind, QueryResult, TableInfo,
     TriggerInfo,
@@ -19,10 +23,26 @@ pub struct TursoClient {
 
 impl TursoClient {
     pub fn new(url: &str, auth_token: &str, tls_enabled: bool, timeout: Duration) -> Result<Self, String> {
+        Self::new_with_options(url, auth_token, tls_enabled, timeout, None, None, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options(
+        url: &str,
+        auth_token: &str,
+        tls_enabled: bool,
+        timeout: Duration,
+        ca_cert_path: Option<&str>,
+        client_cert_path: Option<&str>,
+        client_key_path: Option<&str>,
+        proxy: Option<reqwest::Proxy>,
+    ) -> Result<Self, String> {
         let mut builder = http_client_builder(timeout);
         if turso_accept_invalid_certs(tls_enabled) {
             builder = builder.danger_accept_invalid_certs(true);
         }
+        builder = apply_http_proxy(builder, url, proxy, None, None)?;
+        builder = apply_tls_certificates_for_driver(builder, ca_cert_path, client_cert_path, client_key_path, "Turso")?;
         let http = builder.build().map_err(|e| format!("Failed to configure Turso HTTP client: {e}"))?;
         Ok(Self { http, base_url: url.trim_end_matches('/').to_string(), auth_token: auth_token.to_string() })
     }
@@ -214,6 +234,7 @@ pub async fn list_indexes(client: &TursoClient, _schema: &str, table: &str) -> R
             .filter_map(|row| value_by_column(&column_result.columns, row, "name"))
             .collect();
         indexes.push(IndexInfo {
+            owner: None,
             key_directions: Vec::new(),
             visibility: None,
             key_metadata_complete: false,
@@ -295,6 +316,7 @@ pub async fn list_triggers(client: &TursoClient, _schema: &str, table: &str) -> 
                 valid: None,
                 comment: None,
                 created_at: None,
+                oracle_metadata: None,
                 statement: value_as_string(row.get(1)),
             }
         })
@@ -338,6 +360,7 @@ pub async fn object_source(
         source,
         editable: None,
         routine_parameters: None,
+        trigger: None,
     })
 }
 
@@ -354,21 +377,23 @@ pub async fn execute_query_with_max_rows(
 
     // Split multi-statement SQL: each statement in the pipeline is part of a
     // single implicit transaction, so BEGIN/INSERT/COMMIT must travel together.
-    let statements: Vec<&str> = split_sql_statements(sql);
+    let statements = split_sql_statements(sql);
     let is_reader = statements.len() == 1
-        && starts_with_executable_sql_keyword(statements[0], &["SELECT", "PRAGMA", "EXPLAIN", "WITH"]);
+        && starts_with_executable_sql_keyword(&statements[0], &["SELECT", "PRAGMA", "EXPLAIN", "WITH"]);
 
     // Single-statement transaction control: Turso pipelines are implicitly
     // auto-committed, so standalone BEGIN/COMMIT/ROLLBACK are no-ops.
     let is_tx_control = statements.len() == 1
-        && starts_with_executable_sql_keyword(statements[0], &["BEGIN", "COMMIT", "ROLLBACK", "START", "END"]);
+        && starts_with_executable_sql_keyword(&statements[0], &["BEGIN", "COMMIT", "ROLLBACK", "START", "END"]);
 
     if is_tx_control {
         return Ok(QueryResult {
             columns: vec![],
             column_types: Vec::new(),
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![],
             spatial_columns: vec![],
+            raw_key_cells: Vec::new(),
             spatial_values: vec![],
             rows: vec![],
             affected_rows: 0,
@@ -384,15 +409,17 @@ pub async fn execute_query_with_max_rows(
     }
 
     if is_reader {
-        let result = query_inner(client, statements[0]).await?;
+        let result = query_inner(client, &statements[0]).await?;
         Ok(query_result_from_turso_result(result, start.elapsed().as_millis(), max_rows))
     } else if statements.len() == 1 {
-        let affected_rows = execute_inner(client, statements[0]).await?;
+        let affected_rows = execute_inner(client, &statements[0]).await?;
         Ok(QueryResult {
             columns: vec![],
             column_types: Vec::new(),
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![],
             spatial_columns: vec![],
+            raw_key_cells: Vec::new(),
             spatial_values: vec![],
             rows: vec![],
             affected_rows,
@@ -407,13 +434,16 @@ pub async fn execute_query_with_max_rows(
         })
     } else {
         // Batch multiple statements into a single pipeline for transactional integrity
+        let statements: Vec<&str> = statements.iter().map(String::as_str).collect();
         let result_set = send_pipeline_batch(client, &statements).await?;
         let affected = result_set.affected_row_count.unwrap_or(0);
         Ok(QueryResult {
             columns: vec![],
             column_types: Vec::new(),
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![],
             spatial_columns: vec![],
+            raw_key_cells: Vec::new(),
             spatial_values: vec![],
             rows: vec![],
             affected_rows: affected,
@@ -429,37 +459,10 @@ pub async fn execute_query_with_max_rows(
     }
 }
 
-/// Split SQL text on statement boundaries (naive split on `;` that respects
-/// basic quoting; sufficient for the multi-statement batching use case).
-fn split_sql_statements(sql: &str) -> Vec<&str> {
-    let trimmed = sql.trim();
-    if trimmed.is_empty() {
-        return vec![];
-    }
-    let mut stmts: Vec<&str> = Vec::new();
-    let mut start = 0;
-    let bytes = trimmed.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            b';' if !in_single && !in_double => {
-                let stmt = trimmed[start..i].trim();
-                if !stmt.is_empty() {
-                    stmts.push(stmt);
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    let last = trimmed[start..].trim();
-    if !last.is_empty() && last != ";" {
-        stmts.push(last);
-    }
-    stmts
+/// Split SQL text with the shared SQLite-family splitter, which keeps
+/// `CREATE TRIGGER ... BEGIN ...; END;` bodies in one statement.
+fn split_sql_statements(sql: &str) -> Vec<String> {
+    split_sql_statements_for_database(sql, DatabaseType::Turso)
 }
 
 // ─── Internal helpers ─────────────────────────────────────────────────────────
@@ -595,8 +598,10 @@ fn query_result_from_turso_result(
     QueryResult {
         columns: result.columns,
         column_types: Vec::new(),
+        deferred_large_value_cells: Vec::new(),
         column_sortables: vec![],
         spatial_columns: vec![],
+        raw_key_cells: Vec::new(),
         spatial_values: vec![],
         rows: result.values,
         affected_rows: 0,
@@ -693,6 +698,24 @@ mod tests {
         assert_eq!(split_sql_statements("  ;  "), Vec::<&str>::new());
         assert_eq!(split_sql_statements("SELECT 'a;b' AS x"), vec!["SELECT 'a;b' AS x"]);
         assert_eq!(split_sql_statements("SELECT \"a;b\" AS x; SELECT 2"), vec!["SELECT \"a;b\" AS x", "SELECT 2"]);
+    }
+
+    #[test]
+    fn split_sql_statements_keeps_trigger_body_together() {
+        let trigger = "CREATE TRIGGER orders_audit AFTER INSERT ON orders\nBEGIN\n  INSERT INTO audit VALUES (NEW.id);\n  UPDATE stats SET n = n + 1;\nEND;";
+        let sql =
+            format!("CREATE TABLE orders(id INTEGER PRIMARY KEY);\n{trigger}\nINSERT INTO orders DEFAULT VALUES;");
+        assert_eq!(
+            split_sql_statements(&sql),
+            vec!["CREATE TABLE orders(id INTEGER PRIMARY KEY)", trigger, "INSERT INTO orders DEFAULT VALUES"]
+        );
+    }
+
+    #[test]
+    fn split_sql_statements_keeps_trigger_with_quoted_end_identifier_together() {
+        let trigger =
+            "CREATE TRIGGER t AFTER INSERT ON a BEGIN INSERT INTO [END] VALUES (1); DELETE FROM `BEGIN`; END;";
+        assert_eq!(split_sql_statements(&format!("{trigger} SELECT 1;")), vec![trigger, "SELECT 1"]);
     }
 
     #[test]
@@ -844,5 +867,22 @@ mod tests {
         let qr = query_result_from_turso_result(result, 5, Some(100));
         assert_eq!(qr.rows.len(), 2);
         assert!(!qr.truncated);
+    }
+
+    #[test]
+    fn validates_turso_ca_cert_path_error() {
+        let err = TursoClient::new_with_options(
+            "https://test.turso.io",
+            "token",
+            false,
+            Duration::from_secs(1),
+            Some("/nonexistent/turso-ca.pem"),
+            None,
+            None,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("Failed to read Turso CA certificate at /nonexistent/turso-ca.pem"));
     }
 }
