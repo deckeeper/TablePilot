@@ -1,4 +1,5 @@
 import { pinyin } from "pinyin-pro";
+import type { SqlCompletionMatchMode } from "@/lib/sql/sqlCompletionMatchMode";
 
 const HAN_CHAR = /\p{Script=Han}/u;
 const ASCII_ALNUM = /[a-z0-9]/i;
@@ -11,7 +12,7 @@ const ASCII_QUERY = /^[a-z0-9]+$/;
  * Tiers: case-insensitive substring → pinyin initials ("zzj" highlights each
  * Han character of 总租金) → in-order fuzzy. Returns [] when nothing matches.
  */
-export function completionMatchRanges(label: string, query: string): number[] {
+export function completionMatchRanges(label: string, query: string, matchMode: SqlCompletionMatchMode = "fuzzy"): number[] {
   if (!query) return [];
   const lowerLabel = label.toLowerCase();
   const lowerQuery = query.toLowerCase();
@@ -24,10 +25,15 @@ export function completionMatchRanges(label: string, query: string): number[] {
     if (pinyinRanges) return pinyinRanges;
   }
 
+  if (matchMode === "contains") {
+    return [];
+  }
+
   return fuzzyMatchRanges(lowerLabel, lowerQuery);
 }
 
-function pinyinInitialMatchRanges(label: string, query: string): number[] | null {
+/** UTF-16 offset pairs for a lower-case initials query in the original label. */
+export function pinyinInitialMatchRanges(label: string, query: string): number[] | null {
   // Greedy earliest subsequence over the pinyin-initial positions, so both
   // prefix queries ("zz") and skipping queries ("zj") highlight the matched
   // Han characters.

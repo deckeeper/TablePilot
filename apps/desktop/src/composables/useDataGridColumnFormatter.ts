@@ -22,6 +22,7 @@ import {
 import { filterModeNeedsValue, filterModeUsesRange } from "@/lib/dataGrid/dataGridColumnFilter";
 import type { DataGridContextFilterMode } from "@/lib/dataGrid/dataGridSql";
 import { displayCellValue, type CellValue } from "@/lib/dataGrid/cellValue";
+import { isBinaryColumnFormat, isBinaryFormattableColumnType } from "@/lib/dataGrid/binaryCellDownload";
 import { manualReferenceColumnValidation, manualReferenceKeyColumns, reconcileManualReferenceColumn, type ManualReferenceMetadataStatus } from "@/lib/dataGrid/dataGridForeignKeyDisplay";
 import type { ColumnInfo, DatabaseType, ForeignKeyInfo, QueryResultSourceColumnRef, ReferenceKeyInfo } from "@/types/database";
 import { useSettingsStore } from "@/stores/settingsStore";
@@ -55,6 +56,7 @@ export interface DataGridColumnFormatterProps {
   schema?: string;
   sourceColumns?: Array<string | undefined>;
   queryDisplaySourceColumns?: Array<QueryResultSourceColumnRef | undefined>;
+  resultColumnTypeLabels?: Array<string | undefined>;
   tableMeta?: FormatterTableMeta;
 }
 
@@ -66,7 +68,7 @@ export interface DataGridColumnFormatterOptions {
   tableColumnForGridColumn: (columnIndex: number) => ColumnInfo | undefined;
   foreignKeyForColumn: (columnIndex: number) => ForeignKeyInfo | undefined;
   fetchForeignKeys: () => Promise<void>;
-  displayRowRefs: ComputedRef<readonly unknown[]>;
+  displayRowCount: ComputedRef<number>;
   displayItemAt: (rowIndex: number) => { data: CellValue[] } | undefined;
   shouldIgnoreHeaderPanelClose: (columnIndex: number, openColumn: number | null) => boolean;
   formatForeignKeyCellDisplay: (value: CellValue, columnIndex: number) => string;
@@ -85,6 +87,16 @@ export function useDataGridColumnFormatter(options: DataGridColumnFormatterOptio
   const formatterJsonPath = ref("$.user.name");
   const formatterMaskPrefix = ref(4);
   const formatterMaskSuffix = ref(4);
+  const formatterNumberGrouping = ref(false);
+  const formatterNumberDecimalPlaces = ref<number | string>("");
+  const formatterEnumMappingJson = ref("");
+  const formatterEnumMappingDraft = computed(() => {
+    try {
+      return normalizeColumnFormatter({ kind: "enum-mapping", labels: JSON.parse(formatterEnumMappingJson.value) });
+    } catch {
+      return undefined;
+    }
+  });
   const formatterCustomId = ref(CUSTOM_FORMATTER_NEW);
   const formatterCustomCapturedDeleteVersion = ref<number>();
   const formatterCustomName = ref("");
@@ -131,19 +143,30 @@ export function useDataGridColumnFormatter(options: DataGridColumnFormatterOptio
   const formatterForeignKeyReferenceValidation = computed(() => manualReferenceColumnValidation(formatterForeignKeyColumns.value, formatterForeignKeyReferenceKeys.value, formatterForeignKeyRefColumn.value, formatterForeignKeyReferenceMetadataStatus.value, formatterForeignKeyReferenceFilter.value));
   const savedCustomFormatters = computed(() => Object.values(settingsStore.editorSettings.customColumnFormatters).sort((left, right) => left.name.localeCompare(right.name)));
 
+  // Every header, cell format and menu asks for a column's keys several times per render, and building them
+  // is a database x schema x column product of string concatenations. Resolve all columns once per input change.
+  const formatterKeysByColumn = computed<string[][]>(() => {
+    const connectionId = props.connectionId;
+    if (!connectionId) return [];
+    const databaseType = options.resolvedDatabaseType.value;
+    return props.result.columns.map((resultColumn, columnIndex) =>
+      resultColumn
+        ? columnFormatterKeys({
+            connectionId,
+            database: props.database,
+            schema: props.schema,
+            databaseType,
+            resultColumn,
+            sourceColumn: props.sourceColumns?.[columnIndex],
+            displaySource: props.queryDisplaySourceColumns?.[columnIndex],
+            tableMeta: props.tableMeta,
+          })
+        : [],
+    );
+  });
+
   function formatterKeysForColumn(columnIndex: number): string[] {
-    const resultColumn = props.result.columns[columnIndex];
-    if (!props.connectionId || !resultColumn) return [];
-    return columnFormatterKeys({
-      connectionId: props.connectionId,
-      database: props.database,
-      schema: props.schema,
-      databaseType: options.resolvedDatabaseType.value,
-      resultColumn,
-      sourceColumn: props.sourceColumns?.[columnIndex],
-      displaySource: props.queryDisplaySourceColumns?.[columnIndex],
-      tableMeta: props.tableMeta,
-    });
+    return formatterKeysByColumn.value[columnIndex] ?? [];
   }
 
   function formatterKeyForColumn(columnIndex: number): string | null {
@@ -158,9 +181,17 @@ export function useDataGridColumnFormatter(options: DataGridColumnFormatterOptio
     return undefined;
   }
 
+  function canFormatBinaryColumn(columnIndex: number): boolean {
+    const resultType = props.result.column_types?.[columnIndex];
+    const sourceType = options.tableColumnForGridColumn(columnIndex)?.data_type;
+    const displayType = props.resultColumnTypeLabels?.[columnIndex];
+    return [resultType, sourceType, displayType].some((type) => isBinaryFormattableColumnType(type));
+  }
+
   function columnFormatter(columnIndex: number): ColumnFormatterConfig | undefined {
     const columnType = props.result.column_types?.[columnIndex] ?? options.tableColumnForGridColumn(columnIndex)?.data_type;
-    const savedFormatter = savedColumnFormatterEntry(columnIndex)?.formatter;
+    const saved = savedColumnFormatterEntry(columnIndex)?.formatter;
+    const savedFormatter = saved && (!isBinaryColumnFormat(saved.kind) || canFormatBinaryColumn(columnIndex)) ? saved : undefined;
     const configured = resolveColumnFormatter(savedFormatter, settingsStore.editorSettings.customColumnFormatters, {
       pattern: settingsStore.editorSettings.globalDateTimeDisplayFormat,
       columnType,
@@ -177,8 +208,13 @@ export function useDataGridColumnFormatter(options: DataGridColumnFormatterOptio
     return !!columnFormatter(columnIndex);
   }
 
-  function currentFormatterDraft(): ColumnFormatterConfig {
+  function currentFormatterDraft(): ColumnFormatterConfig | undefined {
+    if (formatterKind.value === "enum-mapping") return formatterEnumMappingDraft.value;
+    if (formatterKind.value === "number") {
+      return { kind: "number", useGrouping: formatterNumberGrouping.value, decimalPlaces: formatterNumberDecimalPlaces.value === "" ? undefined : Number(formatterNumberDecimalPlaces.value) };
+    }
     if (formatterKind.value === "json-path") return { kind: "json-path", path: formatterJsonPath.value.trim() || "$" };
+    if (isBinaryColumnFormat(formatterKind.value)) return { kind: formatterKind.value };
     if (formatterKind.value === "mask") {
       return { kind: "mask", prefix: Math.max(0, Math.floor(Number(formatterMaskPrefix.value) || 0)), suffix: Math.max(0, Math.floor(Number(formatterMaskSuffix.value) || 0)) };
     }
@@ -225,6 +261,9 @@ export function useDataGridColumnFormatter(options: DataGridColumnFormatterOptio
     formatterForeignKeyFilterEndValue.value = "";
     const draft = formatter ?? { kind: "datetime", unit: "auto" as const, pattern: "YYYY-MM-DD HH:mm:ss" as const, timezone: dayjs.tz.guess() };
     formatterKind.value = draft.kind === "custom-ref" ? "custom-template" : draft.kind === "iotdb-timestamp" ? "datetime" : draft.kind;
+    formatterNumberGrouping.value = draft.kind === "number" ? draft.useGrouping : false;
+    formatterNumberDecimalPlaces.value = draft.kind === "number" ? (draft.decimalPlaces ?? "") : "";
+    formatterEnumMappingJson.value = draft.kind === "enum-mapping" ? JSON.stringify(draft.labels, null, 2) : "";
     if (draft.kind === "datetime") {
       formatterDateUnit.value = draft.unit;
       formatterDatetimePattern.value = draft.pattern;
@@ -419,6 +458,7 @@ export function useDataGridColumnFormatter(options: DataGridColumnFormatterOptio
     if (!key) return;
     try {
       let formatter = currentFormatterDraft();
+      if (!formatter) return;
       if (formatterKind.value === "custom-template" && formatterCustomName.value.trim()) {
         const id = formatterCustomId.value === CUSTOM_FORMATTER_NEW ? `fmt_${uuid()}` : formatterCustomId.value;
         const saved = await settingsStore.upsertCustomColumnFormatter({ id, name: formatterCustomName.value, template: formatterCustomTemplate.value }, formatterCustomCapturedDeleteVersion.value);
@@ -433,6 +473,13 @@ export function useDataGridColumnFormatter(options: DataGridColumnFormatterOptio
     } catch (error) {
       options.toast?.(t("grid.tableOperationFailed", { message: translateBackendError(t, error) }), 5000);
     }
+  }
+
+  function applyQuickColumnFormatter(columnIndex: number, formatter: ColumnFormatterConfig) {
+    const key = formatterKeyForColumn(columnIndex);
+    if (!key) return;
+    settingsStore.updateColumnFormatter(key, formatter);
+    if (formatterOpenColumn.value === columnIndex) closeColumnFormatter();
   }
 
   function clearColumnFormatter(columnIndex: number) {
@@ -511,7 +558,7 @@ export function useDataGridColumnFormatter(options: DataGridColumnFormatterOptio
 
   function formatterPreviewRows(columnIndex: number) {
     const formatter = resolveColumnFormatter(currentFormatterDraft(), settingsStore.editorSettings.customColumnFormatters);
-    return options.displayRowRefs.value.slice(0, 5).map((_, index) => {
+    return Array.from({ length: Math.min(5, options.displayRowCount.value) }, (_, index) => {
       const item = options.displayItemAt(index);
       const value = item?.data[columnIndex] ?? null;
       return {
@@ -533,6 +580,10 @@ export function useDataGridColumnFormatter(options: DataGridColumnFormatterOptio
     formatterJsonPath,
     formatterMaskPrefix,
     formatterMaskSuffix,
+    formatterNumberGrouping,
+    formatterNumberDecimalPlaces,
+    formatterEnumMappingJson,
+    formatterEnumMappingDraft,
     formatterCustomId,
     formatterCustomName,
     formatterCustomTemplate,
@@ -571,11 +622,13 @@ export function useDataGridColumnFormatter(options: DataGridColumnFormatterOptio
     savedColumnFormatter,
     columnFormatter,
     columnHasFormatter,
+    canFormatBinaryColumn,
     currentFormatterDraft,
     openColumnFormatter,
     closeColumnFormatter,
     handleColumnFormatterOpenChange,
     saveColumnFormatter,
+    applyQuickColumnFormatter,
     clearColumnFormatter,
     formatterDraftIsSavable,
     selectFormatterKind,

@@ -1,52 +1,34 @@
+import jdbcDialectRules from "../../../../../crates/dbx-sql-core/assets/jdbc-dialect-rules.json";
 import type { ConnectionConfig, DatabaseType } from "@/types/database";
 import { isSchemaAware, spannerObjectTreeSchema, usesDatabaseObjectTreeMode, usesTreeSchemaMode } from "@/lib/database/databaseFeatureSupport";
 import type { CodeMirrorSqlDialectName } from "@/lib/editor/codemirrorSqlDialect";
+import { isSavedCredential } from "@/lib/security/passwordViewer";
 
-export type JdbcDialectConnection = Partial<Pick<ConnectionConfig, "db_type" | "driver_profile" | "driver_label" | "connection_string" | "url_params" | "jdbc_driver_class" | "jdbc_driver_paths" | "database_info" | "external_config" | "username">>;
+export type JdbcDialectConnection = Partial<Pick<ConnectionConfig, "db_type" | "driver_profile" | "driver_label" | "connection_string" | "jdbc_dialect" | "url_params" | "jdbc_driver_class" | "jdbc_driver_paths" | "database_info" | "external_config" | "username">>;
 
 export type GaussdbIdentifierQuoteStyle = "auto" | "double" | "backtick";
-export type GaussdbConnectionMode = "native" | "m-jdbc";
+export type GaussdbConnectionMode = "native" | "m-jdbc" | "dws";
 export type GaussdbTargetServerType = "master" | "slave" | "any";
 export type GaussdbCountQueryDop = 1 | 2 | 4 | 8 | 16;
 
 const GAUSSDB_IDENTIFIER_QUOTE_STYLE_KEY = "gaussdbIdentifierQuoteStyle";
+export const GAUSSDB_DWS_PRODUCT_PROFILE_KEY = "gaussdbProductProfile";
 const GAUSSDB_TARGET_SERVER_TYPE_KEY = "gaussdbTargetServerType";
 const GAUSSDB_COUNT_QUERY_DOP_KEY = "gaussdbCountQueryDop";
 export const GAUSSDB_M_JDBC_DRIVER_PROFILE = "gaussdb-m";
 export const GAUSSDB_M_JDBC_DRIVER_CLASS = "com.huawei.gaussdb.jdbc.Driver";
+export const GAUSSDB_DWS_PRODUCT_PROFILE = "huawei-dws";
 
 const DATABASE_AS_EXECUTION_SCHEMA_TYPES = new Set<DatabaseType>(["hive", "kyuubi", "impala", "argo", "transwarp", "spark"]);
 const CONNECTION_ROOT_SCHEMA_TYPES = new Set<DatabaseType>(["oracle", "dameng", "oceanbase-oracle"]);
 
-const JDBC_DIALECT_MATCHERS: Array<{ type: DatabaseType; patterns: RegExp[] }> = [
-  { type: "databend", patterns: [/jdbc:databend:/i, /com\.databend\.jdbc\.DatabendDriver/i, /databend-jdbc/i] },
-  { type: "starrocks", patterns: [/starrocks/i] },
-  // Phoenix remains a generic JDBC connection, but exposes queryable schemas.
-  // Returning `jdbc` keeps its generic SQL behavior while enabling the schema tree.
-  { type: "jdbc", patterns: [/phoenix/i] },
-  { type: "doris", patterns: [/doris/i] },
-  { type: "goldendb", patterns: [/jdbc:goldendb:/i, /goldendb/i] },
-  // GBase 8a only: 8s (`gbasedbt`/`jdbc:gbasedbt-sqli`) is Informix-based and must stay on jdbc.
-  { type: "gbase", patterns: [/jdbc:gbase:/i, /cn\.gbase\./i, /gbase(?!dbt)(?!8s).*jdbc/i] },
-  { type: "mysql", patterns: [/kyuubi/i] },
-  { type: "hive", patterns: [/inceptor/i, /\bapache\s+hive\b/i, /org\.apache\.hive\.jdbc\.HiveDriver/i, /hive-jdbc/i] },
-  { type: "mysql", patterns: [/jdbc:mysql:/i, /mysql/i, /mariadb/i, /hive2/i] },
-  { type: "gaussdb", patterns: [/jdbc:gaussdb:/i, /com\.huawei\.gaussdb/i, /gaussdb/i] },
-  { type: "dameng", patterns: [/jdbc:dm:/i, /dm\.jdbc\.driver/i, /dameng/i] },
-  { type: "opengauss", patterns: [/jdbc:opengauss:/i, /org\.opengauss/i, /opengauss/i] },
-  { type: "postgres", patterns: [/jdbc:postgresql:/i, /postgres/i] },
-  { type: "sqlserver", patterns: [/jdbc:sqlserver:/i, /sqlserver/i, /mssql/i] },
-  { type: "oracle", patterns: [/jdbc:oracle:/i, /oracle/i] },
-  { type: "clickhouse", patterns: [/jdbc:clickhouse:/i, /clickhouse/i] },
-  { type: "tdengine", patterns: [/jdbc:taos(?:-rs|-ws)?:/i, /taosdata/i, /tdengine/i] },
-  { type: "h2", patterns: [/jdbc:h2:/i, /\bh2\b/i] },
-  { type: "sqlite", patterns: [/jdbc:sqlite:/i, /sqlite/i] },
-  { type: "db2", patterns: [/jdbc:db2:/i, /\bdb2\b/i] },
-  { type: "informix", patterns: [/jdbc:informix/i, /informix/i] },
-  // CacheDB.jar (legacy Caché driver) carries none of the intersystems URL or
-  // class-name markers, so match the jar file name / driver label directly.
-  { type: "iris", patterns: [/jdbc:(?:iris|cache):/i, /com\.intersystems\.jdbc\.(?:IRIS|Cache)Driver/i, /intersystems-jdbc/i, /\bcache(?:db)?\b/i] },
-];
+// First match wins across all driver metadata, including the URL. The
+// SQL file guard compiles the same rules. Keep patterns valid in JS and Rust.
+// Phoenix intentionally stays generic, and GBase 8a excludes gbasedbt and gbase8s.
+const JDBC_DIALECT_MATCHERS = jdbcDialectRules.map(({ type, pattern }) => ({
+  type: type as DatabaseType,
+  pattern: new RegExp(pattern, "i"),
+}));
 
 // ASE uses Transact-SQL, but treating it as SQL Server globally would also
 // enable SQL Server metadata, pagination, and identifier rules. Keep this
@@ -56,11 +38,36 @@ const JDBC_ASE_PROFILE_PATTERNS = [/(?:^|[\s_-])ase(?:$|[\s_-])/i, /\bsap[\s_-]+
 export function inferJdbcDialect(connection?: JdbcDialectConnection): DatabaseType | undefined {
   if (!connection || connection.db_type !== "jdbc") return undefined;
   if (isGbase8sProfile(connection.driver_profile)) return undefined;
+  const connectionString = connection.connection_string?.trim() ?? "";
+  const savedUrl = isSavedCredential(connectionString);
+  if (savedUrl) {
+    if (connection.jdbc_dialect === "oceanbase-oracle") return "oceanbase-oracle";
+    if (connection.jdbc_dialect === "oracle") return "oracle";
+    if (connection.jdbc_dialect === "redshift") return "redshift";
+  }
+  if (/^jdbc:oceanbase:oracle:\/\//i.test(connectionString)) return "oceanbase-oracle";
+  if (/^jdbc:oracle:/i.test(connectionString)) return "oracle";
+  if (/^jdbc:redshift:/i.test(connectionString)) return "redshift";
+  // Saved connections from older servers may only expose the driver or product metadata.
+  if (!connectionString || savedUrl) {
+    if (/^(?:Amazon\s+)?Redshift$/i.test(connection.database_info?.productName?.trim() ?? "")) return "redshift";
+    if (/^com\.amazon\.redshift(?:\.jdbc(?:4[012])?)?\.Driver$/i.test(connection.jdbc_driver_class?.trim() ?? "")) return "redshift";
+    if (!connection.jdbc_driver_class?.trim() && connection.jdbc_driver_paths?.some((path) => /(?:^|[\\/])redshift-?jdbc(?:4[012])?(?:-[\w.-]+)?\.jar$/i.test(path))) return "redshift";
+  }
   const haystack = [connection.driver_profile, connection.driver_label, connection.connection_string, connection.jdbc_driver_class, ...(connection.jdbc_driver_paths ?? []), connection.database_info?.productName, connection.database_info?.serverComment, connection.database_info?.driverName]
     .filter(Boolean)
     .join("\n");
   if (!haystack) return undefined;
-  return JDBC_DIALECT_MATCHERS.find((matcher) => matcher.patterns.some((pattern) => pattern.test(haystack)))?.type;
+  return JDBC_DIALECT_MATCHERS.find((matcher) => matcher.pattern.test(haystack))?.type;
+}
+
+// A missing or redacted jTDS URL can point to SQL Server or Sybase. Both use T-SQL,
+// but a syntax choice must not enable SQL Server metadata for Sybase.
+function usesJtdsSyntax(connection: JdbcDialectConnection): boolean {
+  if (connection.jdbc_driver_class?.trim().toLowerCase() !== "net.sourceforge.jtds.jdbc.driver" || isGbase8sProfile(connection.driver_profile)) return false;
+  const url = connection.connection_string?.trim();
+  if (url && !isSavedCredential(url)) return /^jdbc:jtds:sybase:/i.test(url);
+  return !/^(?:dm\d*|dm6-custom)$/i.test(connection.driver_profile?.trim() ?? "");
 }
 
 export function jdbcDriverProfileUsesSchemaQualification(driverProfile?: string): boolean {
@@ -90,9 +97,13 @@ export function jdbcConnectionUsesDriverRowOffset(connection: JdbcDialectConnect
   return !JDBC_STATEMENT_MAX_ROWS_URL_PREFIXES.some((prefix) => url.startsWith(prefix));
 }
 
+export function isMaxComputeJdbcConnection(connection?: JdbcDialectConnection): boolean {
+  return connection?.db_type === "jdbc" && (connection.connection_string?.trim().toLowerCase().startsWith("jdbc:odps:") ?? false);
+}
+
 export function effectiveDatabaseTypeForConnection(connection?: JdbcDialectConnection): DatabaseType | undefined {
   if (!connection) return undefined;
-  if (connection.db_type === "gbase" && isGbase8sProfile(connection.driver_profile)) return "informix";
+  if (connection.db_type === "gbase8s") return "informix";
   if (connection.db_type === "gbase") return "mysql";
   // MySQL-protocol connections to Doris/StarRocks (db_type=mysql with a
   // starrocks/doris driver_profile) must use the Doris/StarRocks SQL dialect so
@@ -106,6 +117,20 @@ export function effectiveDatabaseTypeForConnection(connection?: JdbcDialectConne
   }
   if (connection.db_type !== "jdbc") return connection.db_type;
   return inferJdbcDialect(connection) ?? "jdbc";
+}
+
+// SQL splitting can use driver evidence without changing metadata or pagination capabilities.
+// A database named "dameng" is not a driver. Only the subprotocol identifies a driver in a URL.
+export function jdbcStatementRangeDialect(connection?: JdbcDialectConnection): DatabaseType | undefined {
+  if (connection?.db_type !== "jdbc") return;
+  const type = effectiveDatabaseTypeForConnection(connection);
+  const url = connection.connection_string?.trim() ?? "";
+  const hidden = !url || isSavedCredential(url);
+  if (type === "jdbc" && hidden && /^(?:dm\d*|dm6-custom)$/i.test(connection.driver_profile?.trim() ?? "")) return "dameng";
+  if (type !== "dameng") return;
+  if (hidden) return type;
+  const subprotocol = /^jdbc:[^:]+:/i.exec(url)?.[0] ?? "";
+  return inferJdbcDialect({ ...connection, connection_string: subprotocol }) ?? "jdbc";
 }
 
 /**
@@ -123,7 +148,7 @@ export function transferDatabaseTypeForConnection(connection?: JdbcDialectConnec
   // the GBase driver manifest explicitly disables data transfer. Keep that
   // capability restriction attached to the raw connection type instead of
   // exposing the mapped MySQL type to transfer callers.
-  if (connection?.db_type === "gbase") return undefined;
+  if (connection?.db_type === "gbase" || connection?.db_type === "gbase8s") return undefined;
   const effective = effectiveDatabaseTypeForConnection(connection);
   if (effective === "doris" || effective === "starrocks") return connection?.db_type;
   return effective;
@@ -136,7 +161,7 @@ export function connectionUsesConnectionRootSchemaMode(connection?: JdbcDialectC
 
 export function connectionShouldLoadIdentifierQuote(connection: JdbcDialectConnection | undefined): boolean {
   if (!connection) return false;
-  if (connection.db_type === "gbase" && isGbase8sProfile(connection.driver_profile)) return true;
+  if (connection.db_type === "gbase8s") return true;
   if (connection.db_type === "kingbase") return true;
   if (connection.db_type === "kyuubi") return true;
   // Cloud Spanner is dual-dialect: the agent reports a backtick for GoogleSQL and
@@ -147,6 +172,11 @@ export function connectionShouldLoadIdentifierQuote(connection: JdbcDialectConne
   if (connection.db_type === "spanner") return true;
   if (gaussdbIdentifierQuoteStyle(connection) !== "auto") return false;
   if (connection.db_type === "gaussdb") return true;
+  // openGauss inherits the database compatibility mode for identifier quoting:
+  // MySQL-compatible (B) databases only accept backticks, while A/PG modes use
+  // double quotes. The backend probes `pg_database.datcompatibility`, so fetch
+  // the reported quote instead of assuming the PostgreSQL default.
+  if (connection.db_type === "opengauss") return true;
   if (connection.db_type !== "jdbc") return false;
   const dialect = inferJdbcDialect(connection);
   return dialect === "jdbc" || ["gaussdb", "opengauss", "postgres"].includes(dialect ?? "");
@@ -170,11 +200,24 @@ export function gaussdbIdentifierQuoteOverride(connection: JdbcDialectConnection
 }
 
 export function gaussdbConnectionMode(connection: JdbcDialectConnection | undefined): GaussdbConnectionMode {
-  return connection?.db_type === "gaussdb" && connection.driver_profile?.toLowerCase() === GAUSSDB_M_JDBC_DRIVER_PROFILE ? "m-jdbc" : "native";
+  if (connection?.db_type !== "gaussdb") return "native";
+  const profile = connection.driver_profile?.toLowerCase();
+  if (profile === GAUSSDB_M_JDBC_DRIVER_PROFILE) return "m-jdbc";
+  if ((profile === undefined || profile === "gaussdb") && externalConfigRecord(connection.external_config)[GAUSSDB_DWS_PRODUCT_PROFILE_KEY] === GAUSSDB_DWS_PRODUCT_PROFILE) {
+    return "dws";
+  }
+  return "native";
 }
 
 export function setGaussdbConnectionMode(connection: JdbcDialectConnection, mode: GaussdbConnectionMode) {
   if (connection.db_type !== "gaussdb") return;
+  const external = externalConfigRecord(connection.external_config);
+  if (mode === "dws") {
+    external[GAUSSDB_DWS_PRODUCT_PROFILE_KEY] = GAUSSDB_DWS_PRODUCT_PROFILE;
+  } else {
+    delete external[GAUSSDB_DWS_PRODUCT_PROFILE_KEY];
+  }
+  connection.external_config = Object.keys(external).length > 0 ? external : undefined;
   connection.driver_profile = mode === "m-jdbc" ? GAUSSDB_M_JDBC_DRIVER_PROFILE : "gaussdb";
   connection.driver_label = "GaussDB";
   connection.jdbc_driver_class = mode === "m-jdbc" ? GAUSSDB_M_JDBC_DRIVER_CLASS : undefined;
@@ -228,12 +271,43 @@ export function sqlSnippetDatabaseTypeForConnection(connection?: JdbcDialectConn
   // ASE uses T-SQL snippets, but mapping it globally to SQL Server would also
   // enable incompatible SQL Server metadata and pagination behavior.
   if (isJdbcAseProfile(connection)) return "sqlserver";
+  const kingbaseType = kingbaseSqlDatabaseType(connection);
+  if (kingbaseType) return kingbaseType;
   return effectiveDatabaseTypeForConnection(connection);
+}
+
+/**
+ * Identifier-folding dialect used when deciding whether "Quote identifiers in
+ * generated SQL" off can leave a name bare (#17260). Kingbase compatibility
+ * modes fold identifiers like their dialect (Oracle mode folds to uppercase;
+ * a bare `T_USER` resolves, so quoting it is unnecessary), while the physical
+ * connection type stays `kingbase` for metadata, transport and capabilities.
+ */
+export function quoteFoldingDatabaseTypeForConnection(connection?: JdbcDialectConnection): DatabaseType | undefined {
+  return kingbaseSqlDatabaseType(connection) ?? effectiveDatabaseTypeForConnection(connection);
+}
+
+/** SQL syntax only: never use this mapping for transport, catalogs or capabilities. */
+export function kingbaseSqlDatabaseType(connection?: JdbcDialectConnection): "mysql" | "postgres" | "oracle" | "sqlserver" | undefined {
+  if (connection?.db_type !== "kingbase") return undefined;
+  const mode = connection.database_info?.compatibilityMode?.trim().toLowerCase();
+  switch (mode) {
+    case "pg":
+    case "postgres":
+    case "postgresql":
+      return "postgres";
+    case "oracle":
+    case "mysql":
+    case "sqlserver":
+      return mode;
+    default:
+      return undefined;
+  }
 }
 
 export function tableStructureDatabaseTypeForConnection(connection?: JdbcDialectConnection): DatabaseType | undefined {
   if (!connection) return undefined;
-  if (connection.db_type === "gbase" && !isGbase8sProfile(connection.driver_profile)) return "gbase";
+  if (connection.db_type === "gbase") return "gbase";
   return effectiveDatabaseTypeForConnection(connection);
 }
 
@@ -253,12 +327,22 @@ export function connectionUsesDatabaseObjectTreeMode(connection?: JdbcDialectCon
 export function connectionShouldDiscoverJdbcSchemas(connection?: JdbcDialectConnection): boolean {
   // GBase 8s exposes owner schemas only when the current database can use them
   // in DML; non-ANSI databases fall back to the flat table tree.
-  if (connection?.db_type === "gbase" && isGbase8sProfile(connection.driver_profile)) return true;
+  if (connection?.db_type === "gbase8s") return true;
   return connection?.db_type === "jdbc" && !inferJdbcDialect(connection);
 }
 
 export function connectionUsesSchemaExecutionContext(connection?: JdbcDialectConnection): boolean {
   return connection?.db_type === "jdbc" && inferJdbcDialect(connection) === "databend";
+}
+
+/**
+ * SQL Server 没有会话级 Schema 切换：后端会把 SQL 文本里未限定的表名改写成
+ * `[schema].[table]`（#8951）。因此页签 Schema 一旦随执行下发就会改变 SQL 语义，
+ * 只有用户显式选择的 Schema 才可以参与改写；连接默认 / 恢复 / 保存的 Schema
+ * 仅用于浏览与补全。IRIS/Kingbase 复用同一改写机制，但本次只收紧 SQL Server。
+ */
+export function sqlServerQualifiesSqlWithTabSchema(connection?: JdbcDialectConnection): boolean {
+  return effectiveDatabaseTypeForConnection(connection) === "sqlserver";
 }
 
 export function connectionQueryExecutionSchema(connection: JdbcDialectConnection | undefined, database: string | undefined, schema: string | undefined, dataMode: boolean): string | undefined {
@@ -348,20 +432,24 @@ export function connectionObjectTreeNodeSchema(connection: JdbcDialectConnection
 
 /** GBase 8s reports the table owner as a schema, but does not accept it in table DML/DDL names. */
 export function connectionTableSqlSchema(connection: JdbcDialectConnection | undefined, schema?: string): string | undefined {
-  if (connection?.db_type === "gbase" && isGbase8sProfile(connection.driver_profile)) return undefined;
+  if (connection?.db_type === "gbase8s" || isGbase8sProfile(connection?.driver_profile)) return undefined;
   return schema;
 }
 
 /** Maps a database type to the corresponding CodeMirror SQL dialect name used by QueryEditor and DdlViewDialog. */
 export function codeMirrorSqlDialect(dbType: DatabaseType | undefined): "mysql" | "postgres" | "sqlserver" {
-  if (dbType === "postgres" || dbType === "gaussdb" || dbType === "kwdb" || dbType === "opengauss") return "postgres";
+  if (dbType === "postgres" || dbType === "gaussdb" || dbType === "kwdb" || dbType === "opengauss" || dbType === "kingbase") return "postgres";
   if (dbType === "sqlserver") return "sqlserver";
   return "mysql";
 }
 
 export function codeMirrorSqlDialectForConnection(connection?: JdbcDialectConnection): CodeMirrorSqlDialectName {
   if (isJdbcAseProfile(connection)) return "sqlserver";
+  const kingbaseType = kingbaseSqlDatabaseType(connection);
+  if (kingbaseType) return kingbaseType;
   const databaseType = effectiveDatabaseTypeForConnection(connection);
+  if (databaseType === "jdbc" && connection && usesJtdsSyntax(connection) && !inferJdbcDialect(connection)) return "sqlserver";
+  if (databaseType === "kingbase") return "postgres";
   if (databaseType === "clickhouse") return "clickhouse";
   return codeMirrorSqlDialect(databaseType);
 }
@@ -394,7 +482,7 @@ function isJdbcAseProfile(connection?: JdbcDialectConnection): boolean {
 }
 
 function isGbase8sProfile(driverProfile?: string): boolean {
-  return driverProfile === "gbase8s";
+  return driverProfile?.trim().toLowerCase() === "gbase8s";
 }
 
 function externalConfigRecord(value: unknown): Record<string, unknown> {

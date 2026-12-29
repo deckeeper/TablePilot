@@ -43,7 +43,8 @@ export interface DataGridVisibleTransposeRow<T> {
   values: Array<DataGridVisibleTransposeCell<T>>;
 }
 
-export interface BuildVisibleTransposeRowsOptions<T> extends BuildTransposeRowsOptions<T> {
+export interface BuildVisibleTransposeRowsOptions<T> extends Omit<BuildTransposeRowsOptions<T>, "records"> {
+  records: T[][] | ((index: number) => T[] | undefined);
   recordIndexes: number[];
   valueIndexes?: number[];
 }
@@ -95,7 +96,7 @@ export interface TransposeFieldWidthOptions {
 }
 
 export interface TransposeRecordWidthsOptions {
-  records: readonly (readonly unknown[])[];
+  records: readonly (readonly unknown[])[] | { length: number; read: (index: number) => readonly unknown[] };
   density: ColumnWidthDensity;
   previousWidths?: readonly number[];
   manualWidthIndexes?: ReadonlySet<number>;
@@ -105,6 +106,9 @@ const TRANSPOSE_RECORD_MIN_WIDTH = 96;
 const TRANSPOSE_RECORD_DEFAULT_WIDTH = 168;
 const TRANSPOSE_FIELD_MIN_WIDTH = 104;
 const TRANSPOSE_FIELD_MAX_WIDTH = 220;
+export const TRANSPOSE_INFO_DEFAULT_WIDTH = 360;
+export const TRANSPOSE_INFO_MIN_WIDTH = 120;
+export const TRANSPOSE_INFO_MAX_WIDTH = 800;
 
 // 转置视图每种密度对应的缩放因子（不再依赖 charWidth）
 const TRANSPOSE_DENSITY_SCALE: Record<ColumnWidthDensity, number> = {
@@ -134,6 +138,26 @@ export function minTransposeFieldWidth(density: ColumnWidthDensity): number {
   return densityScaledWidth(TRANSPOSE_FIELD_MIN_WIDTH, density);
 }
 
+export function defaultTransposeInfoWidth(density: ColumnWidthDensity): number {
+  return densityScaledWidth(TRANSPOSE_INFO_DEFAULT_WIDTH, density);
+}
+
+export function minTransposeInfoWidth(density: ColumnWidthDensity): number {
+  return densityScaledWidth(TRANSPOSE_INFO_MIN_WIDTH, density);
+}
+
+export function calculateTransposeInfoWidth(texts: readonly string[], options: TransposeFieldWidthOptions = {}): number {
+  const density = options.density ?? "standard";
+  const preset = COLUMN_WIDTH_DENSITY_PRESETS[density];
+  const minWidth = options.minWidth ?? minTransposeInfoWidth(density);
+  const maxWidth = options.maxWidth ?? densityScaledWidth(TRANSPOSE_INFO_MAX_WIDTH, density);
+  const charWidth = options.charWidth ?? preset.charWidth;
+  const padding = options.padding ?? preset.cellPadding + 16;
+  const longest = texts.reduce((max, text) => Math.max(max, text.length), 0);
+  if (longest === 0) return defaultTransposeInfoWidth(density);
+  return Math.min(maxWidth, Math.max(minWidth, Math.ceil(longest * charWidth + padding)));
+}
+
 export function calculateTransposeRecordWidth(values: readonly unknown[], density: ColumnWidthDensity): number {
   const preset = COLUMN_WIDTH_DENSITY_PRESETS[density];
   const minWidth = minTransposeRecordWidth(density);
@@ -150,7 +174,7 @@ export function calculateTransposeRecordWidth(values: readonly unknown[], densit
 export function transposeRecordWidthsForDensity(options: TransposeRecordWidthsOptions): number[] {
   const previousWidths = options.previousWidths ?? [];
   const manualWidthIndexes = options.manualWidthIndexes ?? new Set<number>();
-  return options.records.map((record, index) => (manualWidthIndexes.has(index) && previousWidths[index] !== undefined ? previousWidths[index] : calculateTransposeRecordWidth(record, options.density)));
+  return Array.from({ length: options.records.length }, (_, index) => (manualWidthIndexes.has(index) && previousWidths[index] !== undefined ? previousWidths[index] : calculateTransposeRecordWidth("read" in options.records ? options.records.read(index) : options.records[index], options.density)));
 }
 
 export function averageTransposeRecordWidth(widths: readonly number[], density: ColumnWidthDensity): number {
@@ -175,6 +199,7 @@ export type TransposeScrollAlignment = "start" | "nearest";
 export interface TransposeEndAlignmentSpacerOptions {
   viewportWidth: number;
   pinnedWidth: number;
+  recordsWidth: number;
   lastRecordWidth: number;
 }
 
@@ -266,14 +291,15 @@ export function buildTransposeRows<T>(options: BuildTransposeRowsOptions<T>): Ar
 }
 
 export function buildVisibleTransposeRows<T>(options: BuildVisibleTransposeRowsOptions<T>): Array<DataGridVisibleTransposeRow<T>> {
+  const records = options.recordIndexes.map((index) => (typeof options.records === "function" ? options.records(index) : options.records[index]));
   return options.columns.map((column, columnIndex) => {
     return {
       id: `${columnIndex}:${column}`,
       column,
       type: options.types?.[columnIndex] || options.typeByColumn?.get(column) || "",
       ...(options.comments ? { comment: options.comments[columnIndex] || "" } : {}),
-      values: options.recordIndexes.flatMap((recordIndex) => {
-        const record = options.records[recordIndex];
+      values: options.recordIndexes.flatMap((recordIndex, position) => {
+        const record = records[position];
         if (!record) return [];
         const valueIndex = options.valueIndexes?.[columnIndex] ?? columnIndex;
         const value = record[valueIndex] as T;
@@ -301,13 +327,22 @@ export function visibleTransposeRecordWindow(options: TransposeRecordWindowOptio
   const recordViewportWidth = Math.max(0, options.viewportWidth - options.pinnedWidth);
   if (options.recordOffsets?.length === options.totalRecords + 1) {
     const offsets = options.recordOffsets;
-    const firstVisible = Math.max(
-      0,
-      offsets.findIndex((_offset, index) => index < options.totalRecords && offsets[index + 1] > recordScrollLeft),
-    );
-    const firstAfterViewport = offsets.findIndex((offset, index) => index > firstVisible && offset >= recordScrollLeft + recordViewportWidth);
+    // Find the first record ending after the left edge and the first
+    // record starting at or beyond the right edge. Widths are positive.
+    const boundary = (edge: number, strict: boolean) => {
+      let low = 1,
+        high = options.totalRecords;
+      while (low < high) {
+        const mid = low + Math.floor((high - low) / 2);
+        if (strict ? offsets[mid] <= edge : offsets[mid] < edge) low = mid + 1;
+        else high = mid;
+      }
+      return low;
+    };
+    const firstVisible = boundary(recordScrollLeft, true) - 1;
+    const firstAfterViewport = Math.max(firstVisible + 1, boundary(recordScrollLeft + recordViewportWidth, false));
     const start = Math.max(0, firstVisible - overscan);
-    const end = Math.min(options.totalRecords, (firstAfterViewport < 0 ? options.totalRecords : firstAfterViewport) + overscan);
+    const end = Math.min(options.totalRecords, firstAfterViewport + overscan);
     const totalWidth = offsets[options.totalRecords];
     return {
       start,
@@ -351,6 +386,7 @@ export function transposeFieldWidth(columns: string[], options: TransposeFieldWi
 
 export function transposeEndAlignmentSpacerWidth(options: TransposeEndAlignmentSpacerOptions): number {
   const recordViewportWidth = Math.max(0, options.viewportWidth - options.pinnedWidth);
+  if (Math.max(0, options.recordsWidth) <= recordViewportWidth) return 0;
   return Math.max(0, recordViewportWidth - Math.max(0, options.lastRecordWidth));
 }
 

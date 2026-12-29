@@ -1,3 +1,4 @@
+import { buildExecutionCandidates, executableStatementRanges, hasMultipleExecutionTargets, splitSqlStatementRanges, statementRangeAtCursor } from "@/lib/sql/sqlStatementRanges";
 import { ChangeSet, Text } from "@codemirror/state";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -11,6 +12,88 @@ import {
 } from "@/lib/sql/executableStatementRangeCache";
 
 describe("executableStatementRangeCacheForDoc", () => {
+  it.each([
+    "DECLARE @x int=1;\n\nSELECT @x;\nSELECT @x + 1",
+    "DECLARE @x int=1\nSELECT @x",
+    "DECLARE @x int=1;\nBEGIN SELECT @x; END",
+    "IF 1=1 BEGIN DECLARE @x int=1; END; SELECT @x",
+    "DECLARE @x decimal(9,2), @y int; SELECT @y",
+    "DECLARE @x int=1; DECLARE @y int=@x; SELECT @y",
+    "DECLARE @x int=1; IF @x>0\nSELECT @x",
+    "DECLARE @x int=1; SELECT N'中文\nGO\n', @x",
+  ])("keeps SQL Server declarations in cached and uncached execution targets for %s", (batch) => {
+    const sql = "SET NOCOUNT ON;\n" + batch + ";\nDELETE FROM other;\nGO\nSELECT @x;";
+    const pos = sql.indexOf(batch) + batch.length - 1;
+    const doc = Text.of(sql.split("\n"));
+    const cache = executableStatementRangeCacheForDoc(null, doc, "sqlserver");
+    expect(cache.ranges.map((range) => range.sql)).toEqual(["SET NOCOUNT ON", batch, "DELETE FROM other", "SELECT @x"]);
+    expect(executableStatementRangeAtCursor(cache, pos)?.sql).toBe(batch);
+    expect(buildExecutionCandidates(sql, pos, "sqlserver", undefined, cache.statements, false, cache.softRanges)[0]?.sql).toBe(batch);
+    expect(statementRangeAtCursor(sql, pos, "sqlserver")?.sql).toBe(batch);
+    expect(statementRangeAtCursor(sql, pos, "jdbc", { syntaxDialect: "sqlserver" })?.sql).toBe(batch);
+    expect(statementRangeAtCursor(sql, sql.lastIndexOf("SELECT @x"), "sqlserver")?.sql).toBe("SELECT @x");
+    expect(statementRangeAtCursor(sql, sql.indexOf("DELETE"), "sqlserver")?.sql).toBe("DELETE FROM other");
+  });
+
+  it.each([
+    ["IF @x = 1 UPDATE t\nSET a=1", "SET @y = 2"],
+    ["IF @x = 1\nINSERT INTO t VALUES(1)", "SELECT 2"],
+    ["WHILE @x > 0\nSET @x = @x - 1", "SELECT 2"],
+    ["IF @x = 1\nIF 2=2 UPDATE t\nSET a=1", "SELECT 2"],
+  ])("joins a declaration with its guarded statement %s only", (guard, following) => {
+    const batch = "DECLARE @x int = 1;\n" + guard;
+    const sql = batch + "\n" + following;
+    const cache = executableStatementRangeCacheForDoc(null, Text.of(sql.split("\n")), "sqlserver");
+    expect(cache.ranges.map((range) => range.sql)).toEqual([batch, following]);
+    expect(buildExecutionCandidates(sql, batch.length - 1, "sqlserver", undefined, cache.statements, false, cache.softRanges)[0]?.sql).toBe(batch);
+    expect(statementRangeAtCursor(sql, sql.length - 1, "sqlserver")?.sql).toBe(following);
+  });
+
+  it("offers a single execution when all statements depend on the declaration", () => {
+    const sql = "DECLARE @x int = 1; SELECT @x;";
+    expect(buildExecutionCandidates(sql, sql.lastIndexOf("@x"), "sqlserver")).toMatchObject([{ sql, supportedKinds: ["cursor", "all"] }]);
+    expect(hasMultipleExecutionTargets(sql, "sqlserver")).toBe(false);
+    expect(hasMultipleExecutionTargets(sql + "\nGO\nSELECT 2", "sqlserver")).toBe(true);
+  });
+
+  it("keeps source statements distinct and ignores masked DECLARE or variable lookalikes", () => {
+    const sql = "DECLARE @x int; SELECT @x; SELECT '@x'; SELECT @@ROWCOUNT;";
+    expect(splitSqlStatementRanges(sql, "sqlserver")).toHaveLength(4);
+    expect(executableStatementRanges(sql, "sqlserver").map((range) => range.sql)).toEqual(["DECLARE @x int; SELECT @x", "SELECT '@x'", "SELECT @@ROWCOUNT"]);
+    expect(executableStatementRanges("SELECT @declare, [DECLARE], 'DECLARE @x', 1 /* DECLARE @x */; SELECT @x;", "sqlserver")).toHaveLength(2);
+    expect(executableStatementRanges("DECLARE @x int; SELECT @x;", "mysql")).toHaveLength(2);
+  });
+
+  it("invalidates the JDBC cursor and gutter boundaries when the driver resolves to Dameng", () => {
+    const block = "BEGIN x := 1; y := 2; END;";
+    const doc = Text.of([block, "SELECT 2;"]);
+    const fallback = { databaseType: "jdbc" as const, syntaxDialect: "mysql" as const };
+    const original = executableStatementRangeCacheForDoc(null, doc, "jdbc", fallback);
+    const options = { ...fallback, rangeDialect: "dameng" as const };
+    const resolved = executableStatementRangeCacheForDoc(original, doc, "jdbc", options);
+    expect(resolved).not.toBe(original);
+    expect(resolved.ranges).toHaveLength(2);
+    const current = executableStatementRangeAtCursor(resolved, block.indexOf("y :="));
+    expect(current?.sql).toBe(block);
+    expect(executableStatementRangeStartingAt(resolved, 0)).toEqual(current);
+    expect(executableStatementRangeCacheForDoc(resolved, doc, "jdbc", fallback).ranges).toEqual(original.ranges);
+  });
+
+  it.each(["SELECT 1\n  SELECT 2;\n\n SELECT 3;", "SELECT * FROM (SELECT 1) t;", "DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END$$\nDELIMITER ;\nSELECT 2;"])("reuses soft boundaries without changing cursor ownership for %s", (sql) => {
+    const doc = Text.of(sql.split("\n"));
+    const cache = executableStatementRangeCacheForDoc(null, doc, "mysql");
+    const hit = vi.spyOn(cache.softRanges!, "get");
+    for (let pos = 0; pos <= sql.length; pos++) {
+      for (const nested of [false, true]) {
+        expect(buildExecutionCandidates(sql, pos, "mysql", undefined, cache.statements, nested, cache.softRanges)).toEqual(buildExecutionCandidates(sql, pos, "mysql", undefined, undefined, nested));
+      }
+    }
+    expect(hit).toHaveBeenCalled();
+    const changed = executableStatementRangeCacheForDoc(cache, Text.of(["SELECT 3"]), "mysql");
+    expect(changed.softRanges).not.toBe(cache.softRanges);
+    expect(executableStatementRangeCacheForDoc(cache, doc, "postgres").softRanges).not.toBe(cache.softRanges);
+  });
+
   it("tracks MongoDB commands for current-statement framing", () => {
     const sql = 'db.users.find({})\n\ndb.getCollection("audit.logs").countDocuments({})';
     const doc = Text.of(sql.split("\n"));
@@ -71,6 +154,17 @@ describe("executableStatementRangeCacheForDoc", () => {
     expect(executableStatementRangeStartingAt(cache, doc.line(1).from)?.sql).toBe(sql.slice(0, -1));
   });
 
+  it.each(["-- 存储过程说明\n-- 作者 : 张三", "/* 说明 /* 内部说明 */\nGO\n保留完整注释 */"])("includes SQL Server procedure header comments when running from the CREATE line: %s", (header) => {
+    const procedure = `${header}\nCREATE PROCEDURE dbo.p AS\nBEGIN\n    SELECT 1;\n    SELECT 2;\nEND;`;
+    const sql = `${procedure}\nGO\nSELECT 3;`;
+    const doc = Text.of(sql.split("\n"));
+    const cache = executableStatementRangeCacheForDoc(null, doc, "sqlserver");
+
+    expect(executableStatementRangeStartingAt(cache, doc.lineAt(sql.indexOf("CREATE PROCEDURE")).from)?.sql).toBe(procedure);
+    expect(executableStatementRangeStartingAt(cache, doc.lineAt(sql.indexOf("SELECT 1")).from)).toBeNull();
+    expect(executableStatementRangeAtCursor(cache, sql.indexOf("SELECT 2"))?.sql).toBe(procedure);
+  });
+
   it("keeps a valid placeholder-only line executable and respects disabled MyBatis syntax", () => {
     const sql = ["SELECT *", "FROM t", "#{where_clause};"].join("\n");
     const doc = Text.of(sql.split("\n"));
@@ -115,6 +209,32 @@ describe("executableStatementRangeCacheForDoc", () => {
     const cache = executableStatementRangeCacheForDoc(null, doc, "sqlserver");
 
     expect(executableStatementRangeStartingAt(cache, doc.line(2).from)?.sql).toBe(sql);
+    expect(executableStatementRangeAtCursor(cache, doc.line(2).from + 2)?.sql).toBe(sql);
+  });
+
+  it("keeps Kingbase SQLServer temporary tables executable at the cursor and gutter", () => {
+    const sql = "/*+ hint */\nSELECT\n#temporary_table.id\nFROM #temporary_table";
+    const doc = Text.of(sql.split("\n"));
+    const cache = executableStatementRangeCacheForDoc(null, doc, "kingbase", { compatibilityMode: "sqlserver" });
+    expect(executableStatementRangeStartingAt(cache, doc.line(2).from)?.sql).toBe(sql);
+    expect(executableStatementRangeAtCursor(cache, doc.line(3).from + 2)?.sql).toBe(sql);
+  });
+
+  it("resolves the SQL gutter after a Kingbase MySQL proxy directive", () => {
+    const sql = "/*proxy*/\nSELECT 1;";
+    const doc = Text.of(sql.split("\n"));
+    const cache = executableStatementRangeCacheForDoc(null, doc, "kingbase", { compatibilityMode: "mysql" });
+    expect(executableStatementRangeStartingAt(cache, doc.line(2).from)?.sql).toBe(sql.slice(0, -1));
+  });
+
+  it("preserves PG JSON path operators in statements and cursor ranges", () => {
+    const statement = `SELECT '{"a":{"b":7}}'::jsonb\n#>> '{a,b}' AS value`;
+    const doc = Text.of(`${statement};\nSELECT 2;`.split("\n"));
+    for (const type of ["kingbase", "postgres"] as const) {
+      const cache = executableStatementRangeCacheForDoc(null, doc, type, { compatibilityMode: "pg" });
+      expect(cache.ranges.map((range) => range.sql)).toEqual([statement, "SELECT 2"]);
+      expect(executableStatementRangeAtCursor(cache, doc.line(2).from + 2)?.sql).toBe(statement);
+    }
   });
 
   it("does not attach ordinary leading block comments to gutter execution", () => {
